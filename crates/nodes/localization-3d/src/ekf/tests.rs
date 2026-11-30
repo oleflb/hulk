@@ -1,7 +1,7 @@
 use super::*;
-use linear_algebra::{IntoTransform, vector};
+use linear_algebra::{IntoTransform, point, vector};
 
-use types::visual_odometry::VisualOdometryDelta;
+use types::{visual_localization::VisualAssociationSource, visual_odometry::VisualOdometryDelta};
 
 fn ms(value: i64) -> Time {
     Time::from_nanos(value * 1_000_000)
@@ -17,6 +17,26 @@ fn rest() -> ImuState {
     ImuState {
         linear_acceleration: vector![0., 0., 9.81],
         ..Default::default()
+    }
+}
+
+fn image() -> VisualLocalizationFrame {
+    VisualLocalizationFrame {
+        epoch: 0,
+        generation: 0,
+        source: VisualAssociationSource::Global,
+        robot_to_camera: Isometry3::rotation(Vector3::x() * std::f32::consts::PI)
+            .framed_transform(),
+        camera_intrinsic: projection::intrinsic::Intrinsic::new(
+            Vector2::repeat(400.),
+            point![320., 240.],
+        ),
+        associations: [(-0.5, -0.4), (0.5, -0.4), (0.5, 0.4), (-0.5, 0.4)]
+            .map(|(x, y)| FieldMarkAssociation {
+                detection: point![320. + 400. * x, 240. - 400. * y],
+                field_point: point![x, y, 0.],
+            })
+            .to_vec(),
     }
 }
 
@@ -203,4 +223,33 @@ fn relative_motion_observations_recover_injected_bias() {
         "{:?}",
         s.accelerometer_bias()
     );
+}
+
+#[test]
+fn projected_alignment_matches_robot_field_motion() {
+    let mut s = filter(Isometry3::new(
+        Vector3::new(2., -1., 0.5),
+        Vector3::new(0.2, -0.3, 0.7),
+    ));
+    s.aligned = true;
+    s.inject_alignment(Vector3::new(0.4, -1., 3.));
+    let (pose, field_map) = s.field_pose_map().unwrap();
+    let map = State::planar_correction_map(&pose, &field_map).unwrap();
+    for axis in 0..DIM {
+        let mut step = SVector::zeros();
+        step[axis] = 1e-6;
+        let mut full = s.clone();
+        full.inject(&step);
+        let mut planar = s.clone();
+        planar.inject_alignment(map * step);
+        let pose = |s: &State| {
+            let pose = s.field_estimate().unwrap().pose.inner;
+            Vector3::new(
+                pose.rotation.euler_angles().2,
+                pose.translation.x,
+                pose.translation.y,
+            )
+        };
+        assert!((pose(&full) - pose(&planar)).amax() < 1e-11, "axis {axis}");
+    }
 }

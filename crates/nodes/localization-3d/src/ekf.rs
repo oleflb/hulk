@@ -1,12 +1,16 @@
+use std::ops::AddAssign;
+
 use booster::ImuState;
 use color_eyre::{Result, eyre::ensure};
 use nalgebra::{
-    Isometry3, Matrix2, Matrix3, Matrix6, Rotation2, SMatrix, SVector, UnitQuaternion, Vector2,
-    Vector3, Vector6,
+    Isometry3, Matrix2, Matrix2x3, Matrix3, Matrix6, Rotation2, SMatrix, SVector, UnitQuaternion,
+    Vector2, Vector3, Vector6,
 };
 use ros_z::time::Time;
 use types::{
-    camera_geometry::CameraGeometry, odometry::KinematicOdometryDelta,
+    camera_geometry::CameraGeometry,
+    odometry::KinematicOdometryDelta,
+    visual_localization::{FieldMarkAssociation, VisualLocalizationFrame},
     visual_odometry::VisualOdometer,
 };
 
@@ -113,6 +117,20 @@ impl State {
                 .copy_from(&(-dt * input.fixed_view::<9, 3>(0, 6)));
         }
         self.propagate_covariance(&transition, &input, dt);
+        if let Some(alignment) = self.local_to_field() {
+            // Map-to-odometry alignment absorbs drift while Local is never moved
+            // by landmarks. Yaw noise pivots about the robot, not the field origin.
+            let xy = alignment.inner * nalgebra::Point2::from(position.xy());
+            let pivot = Vector3::new(1.0, xy.y, -xy.x);
+            let model = &self.parameters.model;
+            let mut diffusion = pivot * pivot.transpose() * model.alignment_yaw_random_walk.powi(2);
+            for axis in [1, 2] {
+                diffusion[(axis, axis)] += model.alignment_translation_random_walk.powi(2);
+            }
+            self.covariance
+                .fixed_view_mut::<3, 3>(ALIGNMENT, ALIGNMENT)
+                .add_assign(dt * diffusion);
+        }
         self.write_pose(
             ROTATION,
             POSITION,
@@ -381,5 +399,148 @@ impl State {
         }
         self.camera_endpoint = camera.map(|c| (self.time, c));
         self.camera_epoch = sample.epoch;
+    }
+
+    fn mark_model(
+        &self,
+        pose: &Isometry3<f64>,
+        frame: &VisualLocalizationFrame,
+        mark: &FieldMarkAssociation,
+    ) -> Option<(SMatrix<f64, 2, 6>, Vector2<f64>)> {
+        let camera = frame.robot_to_camera.inner.cast::<f64>();
+        let robot = pose.inverse_transform_point(&mark.field_point.inner.cast());
+        let point = camera * robot;
+        let intrinsic = frame.camera_intrinsic;
+        if !point.iter().all(|v| v.is_finite())
+            || point.z <= self.parameters.visual.min_reprojection_depth
+        {
+            return None;
+        }
+        let normalized = point.coords.xy() / point.z;
+        let f = intrinsic.focals.cast::<f64>();
+        let projection = Matrix2x3::new(f.x, 0., -f.x * normalized.x, 0., f.y, -f.y * normalized.y)
+            / point.z
+            * camera.rotation.to_rotation_matrix().into_inner();
+        let mut j = SMatrix::<f64, 2, 6>::zeros();
+        j.fixed_view_mut::<2, 3>(0, 0)
+            .copy_from(&(projection * robot.coords.cross_matrix()));
+        j.fixed_view_mut::<2, 3>(0, 3).copy_from(&-projection);
+        Some((
+            j,
+            mark.detection.inner.coords.cast::<f64>()
+                - f.component_mul(&normalized)
+                - intrinsic.optical_center.inner.coords.cast(),
+        ))
+    }
+
+    /// Initialize planar alignment from an independently fitted field pose. The
+    /// image normal equations give both the fit noise and dependence on Local.
+    pub fn initialize_alignment(
+        &mut self,
+        field_pose: linear_algebra::Isometry3<
+            coordinate_systems::Robot,
+            coordinate_systems::Field,
+            f64,
+        >,
+        frame: &VisualLocalizationFrame,
+    ) -> bool {
+        if !crate::alignment::valid_visual_frame(frame, &self.parameters.visual) {
+            return false;
+        }
+        let Some(trial) = self.with_alignment(field_pose, frame) else {
+            return false;
+        };
+        *self = trial;
+        true
+    }
+
+    pub(crate) fn with_alignment(
+        &self,
+        field_pose: linear_algebra::Isometry3<
+            coordinate_systems::Robot,
+            coordinate_systems::Field,
+            f64,
+        >,
+        frame: &VisualLocalizationFrame,
+    ) -> Option<Self> {
+        let field_pose = field_pose.inner;
+        let local = self.robot_to_local().inner;
+        let yaw = field_pose.rotation.euler_angles().2 - local.rotation.euler_angles().2;
+        let xy = field_pose.translation.vector.xy()
+            - Rotation2::new(yaw) * local.translation.vector.xy();
+        let mut trial = self.clone();
+        trial
+            .values
+            .fixed_rows_mut::<3>(ALIGNMENT)
+            .copy_from(&Vector3::new(yaw, xy.x, xy.y));
+        trial.aligned = true;
+        trial.fit_alignment(frame).then_some(trial)
+    }
+
+    fn fit_alignment(&mut self, frame: &VisualLocalizationFrame) -> bool {
+        // The global seed also fits height. Hold the actual local height and tilt
+        // fixed when fitting the three parameters whose covariance we initialize.
+        for iteration in 0..5 {
+            let Some((pose, map)) = self.field_pose_map() else {
+                return false;
+            };
+            let mut normal = Matrix3::zeros();
+            let mut coupled = SMatrix::<f64, 3, DIM>::zeros();
+            let mut gradient = Vector3::zeros();
+            let mut squared_error = 0.0;
+            for mark in &frame.associations {
+                let Some((j, residual)) = self.mark_model(&pose, frame, mark) else {
+                    return false;
+                };
+                if !residual.iter().all(|v| v.is_finite()) {
+                    return false;
+                }
+                let mut h = j * map;
+                let a = h.fixed_columns::<3>(ALIGNMENT).into_owned();
+                h.fixed_columns_mut::<3>(ALIGNMENT).fill(0.);
+                normal += a.transpose() * a;
+                coupled += a.transpose() * h;
+                gradient += a.transpose() * residual;
+                squared_error += residual.norm_squared();
+            }
+            let Some(factor) = normal.cholesky() else {
+                return false;
+            };
+            let step = factor.solve(&gradient);
+            if !step.iter().all(|v| v.is_finite()) {
+                return false;
+            }
+            if iteration < 4 && step.norm_squared() > 1e-12 {
+                self.inject_alignment(step);
+                continue;
+            }
+            if squared_error
+                > frame.associations.len() as f64 * self.parameters.visual.max_rms_px.powi(2)
+            {
+                return false;
+            }
+            let j = -factor.solve(&coupled);
+            let cross = j * self.covariance;
+            let variance = cross * j.transpose()
+                + factor.inverse() * self.parameters.visual_feature_noise_variance;
+            self.covariance
+                .fixed_rows_mut::<3>(ALIGNMENT)
+                .copy_from(&cross);
+            self.covariance
+                .fixed_columns_mut::<3>(ALIGNMENT)
+                .copy_from(&cross.transpose());
+            self.covariance
+                .fixed_view_mut::<3, 3>(ALIGNMENT, ALIGNMENT)
+                .copy_from(&variance);
+            return self.finite();
+        }
+        false
+    }
+
+    pub fn finite(&self) -> bool {
+        self.values
+            .iter()
+            .chain(self.covariance.iter())
+            .all(|x| x.is_finite())
     }
 }
