@@ -1,5 +1,7 @@
 use coordinate_systems::{Local, Robot};
-use linear_algebra::Isometry3;
+use linear_algebra::{Isometry3, Vector3};
+#[cfg(test)]
+use nalgebra::Vector6;
 use nalgebra::{Isometry3 as Pose, SMatrix, SVector, Translation3, UnitQuaternion};
 use ros_z::time::Time;
 use types::localization::PoseEstimate;
@@ -28,6 +30,7 @@ pub struct State {
     pub(super) covariance: Covariance,
     /// Committed source time of the live navigation state.
     pub(super) time: Time,
+    pub(super) parameters: Localization3dParameters,
 }
 
 impl State {
@@ -40,6 +43,7 @@ impl State {
             values: SVector::zeros(),
             covariance: Covariance::zeros(),
             time,
+            parameters: p.clone(),
         };
         state.write_pose(ROTATION, POSITION, pose.inner);
         for (offset, sigma) in [
@@ -74,7 +78,7 @@ impl State {
         )
     }
 
-    fn write_pose(&mut self, rotation: usize, position: usize, pose: Pose<f64>) {
+    pub(super) fn write_pose(&mut self, rotation: usize, position: usize, pose: Pose<f64>) {
         self.values
             .fixed_rows_mut::<3>(rotation)
             .copy_from(&pose.rotation.scaled_axis());
@@ -93,6 +97,21 @@ impl State {
         self.time
     }
 
+    /// Robot-origin velocity in Local axes, m/s.
+    pub(crate) fn velocity(&self) -> Vector3<Local, f64> {
+        Vector3::wrap(self.triplet(VELOCITY))
+    }
+
+    /// Additive gyro offset in Robot axes, rad/s, subtracted before integration.
+    pub(crate) fn gyroscope_bias(&self) -> Vector3<Robot, f64> {
+        Vector3::wrap(self.triplet(GYRO_BIAS))
+    }
+
+    /// Residual specific-force offset in Robot axes, m/s², after fixed calibration.
+    pub(crate) fn accelerometer_bias(&self) -> Vector3<Robot, f64> {
+        Vector3::wrap(self.triplet(ACCEL_BIAS))
+    }
+
     fn local_pose_map() -> SMatrix<f64, 6, DIM> {
         let mut map = SMatrix::<f64, 6, DIM>::zeros();
         map.fixed_view_mut::<3, 3>(0, ROTATION).fill_with_identity();
@@ -106,6 +125,49 @@ impl State {
         PoseEstimate {
             pose,
             covariance: map * self.covariance * map.transpose(),
+        }
+    }
+
+    /// Reset covariance into the tangent at the updated nominal value.
+    #[cfg(test)]
+    fn reset<const N: usize>(&mut self, offset: usize, jacobian: SMatrix<f64, N, N>) {
+        let rows = jacobian * self.covariance.fixed_rows::<N>(offset);
+        self.covariance.fixed_rows_mut::<N>(offset).copy_from(&rows);
+        let cols = self.covariance.fixed_columns::<N>(offset) * jacobian.transpose();
+        self.covariance
+            .fixed_columns_mut::<N>(offset)
+            .copy_from(&cols);
+    }
+
+    #[cfg(test)]
+    pub(super) fn inject(&mut self, delta: &SVector<f64, DIM>) {
+        let theta = delta.fixed_rows::<3>(ROTATION).into_owned();
+        if delta.fixed_rows::<9>(0).norm_squared() != 0.0 {
+            let twist = |i| {
+                Vector6::from_iterator(theta.iter().chain(delta.fixed_rows::<3>(i).iter()).copied())
+            };
+            let p = twist(POSITION);
+            let v = twist(VELOCITY);
+            let inc = lie::exp(&p);
+            let velocity = inc.rotation * self.velocity().inner + lie::exp(&v).translation.vector;
+            self.write_pose(ROTATION, POSITION, inc * self.robot_to_local().inner);
+            self.values
+                .fixed_rows_mut::<3>(VELOCITY)
+                .copy_from(&velocity);
+            let jp = lie::right_jacobian(&-p);
+            let jv = lie::right_jacobian(&-v);
+            let mut reset = SMatrix::<f64, 9, 9>::zeros();
+            reset.fixed_view_mut::<6, 6>(0, 0).copy_from(&jv);
+            reset
+                .fixed_view_mut::<3, 3>(6, 0)
+                .copy_from(&jp.fixed_view::<3, 3>(3, 0));
+            reset
+                .fixed_view_mut::<3, 3>(6, 6)
+                .copy_from(&jp.fixed_view::<3, 3>(3, 3));
+            self.reset(0, reset);
+        }
+        for i in GYRO_BIAS..GYRO_BIAS + 6 {
+            self.values[i] += delta[i];
         }
     }
 }
