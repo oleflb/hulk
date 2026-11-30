@@ -14,7 +14,7 @@ use types::{
     visual_odometry::VisualOdometer,
 };
 
-pub mod lie;
+mod lie;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -275,7 +275,7 @@ impl State {
         self.inject(&step);
     }
 
-    pub fn observe_up(&mut self, up: Vector3<f64>, dt: f64) {
+    pub(crate) fn observe_up(&mut self, up: Vector3<f64>, dt: f64) {
         let inverse = self
             .robot_to_local()
             .inner
@@ -297,7 +297,7 @@ impl State {
     /// A kinematic delta certifies a continuous support interval. At its endpoint
     /// use the lower sole to constrain height in both directions. Without contact
     /// evidence, soles only constrain penetration (the robot may be airborne).
-    pub fn observe_feet(&mut self, feet: [Vector3<f64>; 2], supported: bool) {
+    pub(crate) fn observe_feet(&mut self, feet: [Vector3<f64>; 2], supported: bool) {
         let pose = self.robot_to_local().inner;
         if supported {
             let [left, right] = feet.map(|foot| pose.rotation * foot + pose.translation.vector);
@@ -367,7 +367,7 @@ impl State {
         }
     }
 
-    pub fn observe_kinematic_odometry(&mut self, sample: KinematicOdometryDelta) {
+    pub(crate) fn observe_kinematic_odometry(&mut self, sample: KinematicOdometryDelta) {
         let Some(p) = &self.parameters.kinematic_odometry_noise else {
             return;
         };
@@ -417,7 +417,7 @@ impl State {
         }
     }
 
-    pub fn observe_visual_odometry(
+    pub(crate) fn observe_visual_odometry(
         &mut self,
         sample: VisualOdometer,
         camera: Option<CameraGeometry>,
@@ -625,16 +625,26 @@ impl State {
             .then_some(trial)
     }
 
-    pub const DIMENSION: usize = DIM;
+    pub(crate) const DIMENSION: usize = DIM;
 
-    pub fn set_visual_parameters(&mut self, visual: &crate::parameters::VisualParameters) {
+    pub(crate) fn set_visual_parameters(&mut self, visual: &crate::parameters::VisualParameters) {
         self.parameters.visual.clone_from(visual);
     }
 
-    pub fn finite(&self) -> bool {
+    pub(crate) fn finite(&self) -> bool {
         self.values
             .iter()
             .chain(self.covariance.iter())
             .all(|x| x.is_finite())
+    }
+
+    pub(crate) fn bias(&self) -> crate::ImuBiasEstimate {
+        crate::ImuBiasEstimate {
+            gyroscope: self.gyroscope_bias(),
+            accelerometer: self.accelerometer_bias(),
+            covariance: std::array::from_fn(|r| {
+                std::array::from_fn(|c| self.covariance[(GYRO_BIAS + r, GYRO_BIAS + c)])
+            }),
+        }
     }
 }

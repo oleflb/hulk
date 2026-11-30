@@ -34,15 +34,15 @@ use crate::{
     initial_robot_to_local_from_imu,
 };
 
-pub type Detections = Vec<Object<RobocupObjectLabel>>;
-pub type Inputs = FutureMap<(
+type Detections = Vec<Object<RobocupObjectLabel>>;
+type Inputs = FutureMap<(
     FutureQueueSubscriber<ImuState>,
     FutureQueueSubscriber<Detections>,
     FutureQueueSubscriber<KinematicOdometryDelta>,
     FutureQueueSubscriber<VisualOdometer>,
     FutureQueueSubscriber<TimeWrapper<RobotKinematics>>,
 )>;
-pub type Batch = FutureResult<(
+type Batch = FutureResult<(
     Option<ImuState>,
     Option<Detections>,
     Option<KinematicOdometryDelta>,
@@ -50,7 +50,7 @@ pub type Batch = FutureResult<(
     Option<TimeWrapper<RobotKinematics>>,
 )>;
 
-pub async fn inputs(node: &Node, lag: Duration) -> Result<Inputs> {
+async fn inputs(node: &Node, lag: Duration) -> Result<Inputs> {
     Ok(node
         .create_future_map_builder()
         .create_future_subscriber("inputs/imu_state", lag)
@@ -74,7 +74,7 @@ pub fn run_boxed(ctx: Arc<Context>) -> Pin<Box<dyn Future<Output = Result<()>> +
 }
 
 // Consume announcements even while a global association is using the compute worker.
-pub async fn collect(
+async fn collect(
     node: Arc<Node>,
     mut source: Inputs,
     lag: Duration,
@@ -151,6 +151,10 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
         .publisher::<LocalizationEstimate>("localization/estimate")
         .build()
         .await?;
+    let diagnostics = node
+        .publisher::<crate::EkfDiagnostics>("debug/ekf_diagnostics")
+        .build()
+        .await?;
     let statuses = node
         .publisher::<LocalizationStatus>("localization/status")
         .qos(latched)
@@ -175,6 +179,7 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
     let mut last_foot = None;
     let mut latest_feet = None;
     let mut late = 0_u64;
+    let mut last_diagnostic = None;
     tracing::info!("localization3d running ordered invariant EKF");
     loop {
         let config = settings.snapshot();
@@ -201,6 +206,8 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
             item = batches.recv() => Some(item.ok_or_else(||eyre!("input collector stopped"))?),
         };
         let mut estimate = None;
+        let started = std::time::Instant::now();
+        let mut measurements = 0;
         for (time, (imu, objects, legs, vo, feet)) in batch.into_iter().flatten() {
             let now = node.clock().now();
             if time < epoch_start || time > now {
@@ -229,6 +236,16 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
                     .all(|v| v.is_finite())
             });
             let feet = feet.filter(|feet| feet.time == time);
+            measurements += [
+                imu.is_some(),
+                objects.is_some(),
+                legs.is_some(),
+                vo.is_some(),
+                feet.is_some(),
+            ]
+            .into_iter()
+            .filter(|present| *present)
+            .count();
             if let Some(feet) = feet {
                 latest_feet = Some(feet);
             }
@@ -362,6 +379,25 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
         }
         if let Some(estimate) = estimate {
             estimates.publish(estimate.time, &estimate).await?;
+            if last_diagnostic
+                .is_none_or(|last: Time| estimate.time.abs_diff(last) >= p.diagnostic_interval)
+                && let Some(motion) = &tracker.motion
+            {
+                last_diagnostic = Some(estimate.time);
+                let duration = started.elapsed();
+                diagnostics
+                    .publish_if_subscribed(node.clock().now(), || {
+                        std::future::ready(crate::EkfDiagnostics {
+                            time: estimate.time,
+                            epoch: estimate.epoch,
+                            duration,
+                            state_count: crate::ekf::State::DIMENSION,
+                            measurement_count: measurements,
+                            imu_bias: motion.filter.bias(),
+                        })
+                    })
+                    .await?;
+            }
         }
     }
 }
