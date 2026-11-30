@@ -1,7 +1,10 @@
 use booster::ImuState;
 use color_eyre::{Result, eyre::ensure};
-use nalgebra::{Isometry3, Matrix3, SMatrix, SVector, UnitQuaternion, Vector3};
+use nalgebra::{
+    Isometry3, Matrix2, Matrix3, Rotation2, SMatrix, SVector, UnitQuaternion, Vector2, Vector3,
+};
 use ros_z::time::Time;
+use types::odometry::KinematicOdometryDelta;
 
 pub mod lie;
 mod state;
@@ -13,6 +16,7 @@ use state::*;
 
 // Chi-squared gates for squared normalized innovations: residual dimension and quantile.
 const CHI_SQUARED_1D_999: f64 = 10.83;
+const CHI_SQUARED_2D_99: f64 = 9.21;
 const CHI_SQUARED_3D_999: f64 = 16.3;
 
 struct Innovation<const M: usize> {
@@ -248,5 +252,65 @@ impl State {
             nalgebra::Matrix1::new(self.parameters.model.foot_sigma.powi(2)),
             gate,
         );
+    }
+
+    fn leg_model(&self, measured: Vector2<f64>) -> Option<(SMatrix<f64, 2, DIM>, Vector2<f64>)> {
+        let previous = self.kinematic_clone()?;
+        let current = self.robot_to_local().inner.translation.vector;
+        let previous = previous.inner;
+        let forward = previous.rotation * Vector3::x();
+        let horizontal = forward.xy().norm_squared();
+        if horizontal < 1e-6 {
+            return None;
+        }
+        let yaw = Rotation2::new(-forward.y.atan2(forward.x));
+        let d = current - previous.translation.vector;
+        let predicted = yaw * d.xy();
+        let yaw_j = Vector3::new(
+            -forward.z * forward.x / horizontal,
+            -forward.z * forward.y / horizontal,
+            1.0,
+        );
+        let mut h = SMatrix::<f64, 2, DIM>::zeros();
+        let xy = yaw.matrix();
+        h.fixed_view_mut::<2, 3>(0, ROTATION)
+            .copy_from(&(-xy * current.cross_matrix().fixed_rows::<2>(0)));
+        h.fixed_view_mut::<2, 2>(0, POSITION).copy_from(xy);
+        h.fixed_view_mut::<2, 3>(0, LEG).copy_from(
+            &(xy * previous
+                .translation
+                .vector
+                .cross_matrix()
+                .fixed_rows::<2>(0)
+                - Vector2::new(-predicted.y, predicted.x) * yaw_j.transpose()),
+        );
+        h.fixed_view_mut::<2, 2>(0, LEG + 3).copy_from(&-xy);
+        Some((h, measured - predicted))
+    }
+
+    fn observe_leg_delta(&mut self, measured: Vector2<f64>, noise: Matrix2<f64>) {
+        if let Some((h, residual)) = self.leg_model(measured) {
+            self.correct(h, residual, noise, CHI_SQUARED_2D_99);
+        }
+    }
+
+    pub fn observe_kinematic_odometry(&mut self, sample: KinematicOdometryDelta) {
+        let Some(p) = &self.parameters.kinematic_odometry_noise else {
+            return;
+        };
+        if sample.time != self.time || sample.previous_time >= self.time {
+            return;
+        }
+        if self.leg_time == Some(sample.previous_time) {
+            let variance = p.position_sigma.map(|s| s * s)
+                + p.translation_variance_per_second
+                    * self.time.abs_diff(sample.previous_time).as_secs_f64();
+            self.observe_leg_delta(
+                sample.current_to_previous.inner.translation.vector.cast(),
+                Matrix2::from_diagonal(&variance),
+            );
+        }
+        self.clone_pose(LEG);
+        self.leg_time = Some(self.time);
     }
 }

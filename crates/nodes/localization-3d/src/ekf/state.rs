@@ -13,6 +13,7 @@ pub(super) const VELOCITY: usize = 3;
 pub(super) const POSITION: usize = 6;
 pub(super) const GYRO_BIAS: usize = 9;
 pub(super) const ACCEL_BIAS: usize = 12;
+pub(super) const LEG: usize = 15;
 pub(super) const DIM: usize = 30;
 pub(super) type Covariance = SMatrix<f64, DIM, DIM>;
 
@@ -29,6 +30,8 @@ pub struct State {
     pub(super) covariance: Covariance,
     /// Committed source time of the live navigation state.
     pub(super) time: Time,
+    /// Starting time for the next leg delta, absent until the first endpoint.
+    pub(super) leg_time: Option<Time>,
     pub(super) parameters: Localization3dParameters,
 }
 
@@ -42,6 +45,7 @@ impl State {
             values: SVector::zeros(),
             covariance: Covariance::zeros(),
             time,
+            leg_time: None,
             parameters: p.clone(),
         };
         state.write_pose(ROTATION, POSITION, pose.inner);
@@ -111,6 +115,12 @@ impl State {
         Vector3::wrap(self.triplet(ACCEL_BIAS))
     }
 
+    /// Robot → Local pose (metres) at the last kinematic odometry endpoint.
+    pub(crate) fn kinematic_clone(&self) -> Option<Isometry3<Robot, Local, f64>> {
+        self.leg_time
+            .map(|_| Isometry3::wrap(self.pose(LEG, LEG + 3)))
+    }
+
     fn local_pose_map() -> SMatrix<f64, 6, DIM> {
         let mut map = SMatrix::<f64, 6, DIM>::zeros();
         map.fixed_view_mut::<3, 3>(0, ROTATION).fill_with_identity();
@@ -163,8 +173,40 @@ impl State {
                 .copy_from(&jp.fixed_view::<3, 3>(3, 3));
             self.reset(0, reset);
         }
-        for i in GYRO_BIAS..GYRO_BIAS + 6 {
+        for i in GYRO_BIAS..LEG {
             self.values[i] += delta[i];
+        }
+        {
+            let offset = LEG;
+            let step = delta.fixed_rows::<6>(offset).into_owned();
+            if step.norm_squared() != 0.0 {
+                self.write_pose(
+                    offset,
+                    offset + 3,
+                    lie::exp(&step) * self.pose(offset, offset + 3),
+                );
+                self.reset(offset, lie::right_jacobian(&-step));
+            }
+        }
+    }
+
+    pub(super) fn clone_pose(&mut self, offset: usize) {
+        self.values
+            .as_mut_slice()
+            .copy_within(ROTATION..ROTATION + 3, offset);
+        self.values
+            .as_mut_slice()
+            .copy_within(POSITION..POSITION + 3, offset + 3);
+        // Copy rows first: the subsequent column copies also set clone/clone.
+        for (source, target) in [(ROTATION, offset), (POSITION, offset + 3)] {
+            let rows = self.covariance.fixed_rows::<3>(source).into_owned();
+            self.covariance.fixed_rows_mut::<3>(target).copy_from(&rows);
+        }
+        for (source, target) in [(ROTATION, offset), (POSITION, offset + 3)] {
+            let columns = self.covariance.fixed_columns::<3>(source).into_owned();
+            self.covariance
+                .fixed_columns_mut::<3>(target)
+                .copy_from(&columns);
         }
     }
 }
