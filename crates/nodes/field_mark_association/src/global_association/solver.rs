@@ -16,6 +16,8 @@ use crate::{
     assignment::unique_assignment, map::LandmarkMap,
 };
 
+const MIN_TRIANGLE_DENOMINATOR: f32 = 1.0e-12;
+
 #[derive(Clone, Debug)]
 pub(crate) struct Detection {
     pub id: usize,
@@ -312,6 +314,82 @@ impl<'a> Search<'a> {
             }
         }
     }
+
+    fn refine(&mut self, mut candidate: Candidate) -> Option<Candidate> {
+        for _ in 0..2 {
+            // Reserve the ceiling for eight normal-equation builds and four trial evaluations/step.
+            self.spend(48 * candidate.pairs.len())?;
+            let observations = candidate
+                .pairs
+                .iter()
+                .map(|&(d, m)| {
+                    (
+                        self.map.landmarks[m].xy.inner.coords.cast::<f64>(),
+                        self.detections[d].pixel.inner.coords.cast::<f64>(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let Some(pose) = self
+                .camera
+                .refine(candidate.pose, &observations, |pose| self.valid_pose(pose))
+            else {
+                break;
+            };
+            let next = self.score(pose)?;
+            // Unweighted fitting must not erase stronger admissible evidence, including partial rivals.
+            if self.admissible_rival(&candidate)
+                && (!self.admissible_rival(&next)
+                    || next.score < candidate.score
+                    || (self.consensus(&candidate) && !self.consensus(&next)))
+            {
+                break;
+            }
+            let unchanged = next.pairs == candidate.pairs;
+            candidate = next;
+            if unchanged {
+                break;
+            }
+        }
+        Some(candidate)
+    }
+
+    fn consensus(&self, candidate: &Candidate) -> bool {
+        let config = self.input.parameters;
+        let minimum = minimum_inliers(self.observation_count, config);
+        candidate.pairs.len() >= minimum
+            && candidate.rms <= f64::from(config.max_rms_px)
+            && spread(
+                &candidate.pairs,
+                self.detections,
+                self.map,
+                candidate.pose.height,
+                config,
+            )
+    }
+
+    fn admissible_rival(&self, candidate: &Candidate) -> bool {
+        self.valid_pose(candidate.pose)
+            && candidate.pairs.len() >= 3
+            && candidate.rms <= f64::from(self.input.parameters.max_rms_px)
+    }
+
+    fn certify(&mut self, winner: Candidate) -> Option<Candidate> {
+        self.predict(winner.pose)?;
+        let n = self.detections.len();
+        let m = self.map.landmarks.len();
+        self.spend(n.checked_mul(n)?.checked_mul(n + 1)?)?;
+        let mut benefits = Array2::zeros((n, m + n));
+        for d in 0..n {
+            for l in 0..m {
+                if let Some(edge) = self.edge(d, l) {
+                    benefits[(d, l)] = edge.benefit as f32;
+                }
+            }
+        }
+        let pairs = unique_assignment(&mut benefits, m, self.input.parameters.score_ratio)?;
+        let winner = self.candidate(winner.pose, pairs)?;
+        self.consensus(&winner).then_some(winner)
+    }
 }
 
 fn class_penalty(
@@ -331,4 +409,56 @@ fn class_penalty(
     } else {
         None
     }
+}
+
+fn minimum_inliers(observations: usize, config: &GlobalAssociationConfig) -> usize {
+    if observations == 3 {
+        config.min_inliers
+    } else {
+        config
+            .min_inliers
+            .max(4)
+            .max((observations as f32 * config.min_inlier_fraction).ceil() as usize)
+    }
+}
+
+fn spread(
+    pairs: &[(usize, usize)],
+    detections: &[Detection],
+    map: &LandmarkMap,
+    height: f64,
+    config: &GlobalAssociationConfig,
+) -> bool {
+    let n = pairs.len().min(config.seed_pool_size);
+    for a in 0..n {
+        for b in a + 1..n {
+            for c in b + 1..n {
+                let [(da, ma), (db, mb), (dc, mc)] = [pairs[a], pairs[b], pairs[c]];
+                let q = [detections[da].xy, detections[db].xy, detections[dc].xy];
+                let p = [
+                    map.landmarks[ma].xy.inner.coords,
+                    map.landmarks[mb].xy.inner.coords,
+                    map.landmarks[mc].xy.inner.coords,
+                ];
+                let quality = |points: [Vector2<f32>; 3]| {
+                    let u = points[1] - points[0];
+                    let v = points[2] - points[0];
+                    (u.x * v.y - u.y * v.x).abs()
+                        / (u.norm_squared() + v.norm_squared()).max(MIN_TRIANGLE_DENOMINATOR)
+                };
+                if quality(q) > config.min_seed_quality
+                    && quality(p) > config.min_seed_quality
+                    && (0..3).all(|i| {
+                        (0..i).all(|j| {
+                            f64::from((q[i] - q[j]).norm()) * height
+                                >= f64::from(config.min_detection_baseline)
+                        })
+                    })
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
