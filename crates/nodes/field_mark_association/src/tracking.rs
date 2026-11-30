@@ -29,6 +29,35 @@ struct PredictionNoise {
     pixel_variance: f64,
 }
 
+pub(crate) fn associate(
+    input: AssociationInput<'_>,
+    parameters: &FieldMarkAssociationParameters,
+    prepared: &PreparedAssociation,
+    age: f32,
+) -> Option<AssociationResult> {
+    let map = &prepared.map;
+    let config = parameters.global_localizer;
+    let detections = prepared
+        .detections
+        .iter()
+        .map(|&(_, class, feature)| (class, feature))
+        .collect::<Vec<_>>();
+    if detections.is_empty() {
+        return None;
+    }
+    let estimate = input.geometry.estimate;
+    let noise = PredictionNoise {
+        pose: estimate.covariance + process_covariance(estimate.pose, age, parameters),
+        pixel_variance: f64::from(config.detection_pixel_sigma).powi(2),
+    };
+    let predictions = map
+        .landmarks
+        .iter()
+        .map(|point| project_landmark(point.xy.extend(0.0), input, &noise))
+        .collect::<Vec<_>>();
+    match_predictions(&detections, map, &predictions, &noise, parameters)
+}
+
 pub(crate) fn validated_age(
     input: AssociationInput<'_>,
     tracking: crate::TrackingAssociationParameters,
@@ -105,6 +134,56 @@ fn process_covariance(
         &(field_to_robot.matrix() * translation_noise * field_to_robot.matrix().transpose()),
     );
     current_covariance
+}
+
+fn match_predictions(
+    detections: &[(RobocupObjectLabel, DetectedVisualFeature)],
+    map: &LandmarkMap,
+    predictions: &[Option<Prediction>],
+    noise: &PredictionNoise,
+    parameters: &FieldMarkAssociationParameters,
+) -> Option<AssociationResult> {
+    let log_likelihoods = prediction_log_likelihoods(
+        detections,
+        map,
+        predictions,
+        parameters.global_localizer.mahalanobis_gate,
+    )?;
+    let pairs = match detections.len() {
+        1 => joint_assignment::<2>(detections, predictions, &log_likelihoods, noise, parameters),
+        2 => joint_assignment::<4>(detections, predictions, &log_likelihoods, noise, parameters),
+        3 => joint_assignment::<6>(detections, predictions, &log_likelihoods, noise, parameters),
+        4 => joint_assignment::<8>(detections, predictions, &log_likelihoods, noise, parameters),
+        5 => joint_assignment::<10>(detections, predictions, &log_likelihoods, noise, parameters),
+        _ => {
+            // ponytail: more than five features retain marginal assignment, not a joint likelihood.
+            // Extend joint search only with a measured real-time bound. Row normalization bounds weights.
+            let mut benefits = log_likelihoods;
+            let m = map.landmarks.len();
+            for (row, (_, detection)) in detections.iter().enumerate() {
+                let maximum = benefits
+                    .row(row)
+                    .iter()
+                    .take(m)
+                    .copied()
+                    .fold(f32::NEG_INFINITY, f32::max);
+                for column in 0..benefits.ncols() {
+                    let likelihood = benefits[(row, column)];
+                    benefits[(row, column)] = if column < m && likelihood.is_finite() {
+                        detection.confidence * (likelihood - maximum).exp()
+                    } else {
+                        0.0
+                    };
+                }
+            }
+            unique_assignment(
+                &mut benefits,
+                map.landmarks.len(),
+                parameters.tracking.score_ratio,
+            )
+        }
+    }?;
+    certify(detections, map, predictions, &pairs, parameters)
 }
 
 fn prediction_log_likelihoods(
@@ -303,6 +382,41 @@ fn joint_mahalanobis_gate(marginal_gate: f32, features: usize) -> f64 {
     }
     // Choose the conservative side of the final floating-point bracket.
     lower
+}
+
+fn certify(
+    detections: &[(RobocupObjectLabel, DetectedVisualFeature)],
+    map: &LandmarkMap,
+    predictions: &[Option<Prediction>],
+    pairs: &[(usize, usize)],
+    parameters: &FieldMarkAssociationParameters,
+) -> Option<AssociationResult> {
+    let config = parameters.global_localizer;
+    let tracking = parameters.tracking;
+    if pairs.len() < config.min_inliers.min(detections.len())
+        || pairs.iter().any(|&(row, column)| {
+            predictions[column].is_none_or(|prediction| {
+                (prediction.pixel - detections[row].1.pixel)
+                    .inner
+                    .norm_squared()
+                    > tracking.max_pixel_distance.powi(2)
+            })
+        })
+    {
+        return None;
+    }
+    Some(AssociationResult {
+        associations: pairs
+            .iter()
+            .map(|&(row, column)| FieldMarkAssociation {
+                detection: detections[row].1.pixel,
+                field_point: map.landmarks[column].xy.extend(0.0),
+            })
+            .collect(),
+        source: types::visual_localization::VisualAssociationSource::Tracking,
+        // GlobalLocalizationDebug has a metric residual, not an image-space residual.
+        debug: None,
+    })
 }
 
 fn project_landmark(

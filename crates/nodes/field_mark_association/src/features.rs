@@ -58,7 +58,7 @@ pub fn raw_detections(
 }
 
 /// Filter and deduplicate before ray pruning, so pruning cannot weaken consensus.
-pub fn filter_detections(
+pub(crate) fn filter_detections(
     features: &DetectedVisualFeatures,
     map: &LandmarkMap,
     config: GlobalLocalizerParameters,

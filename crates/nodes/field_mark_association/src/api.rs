@@ -1,19 +1,21 @@
-use coordinate_systems::{Camera, Ground, Robot};
-use linear_algebra::{Isometry3, Rotation3};
+use coordinate_systems::{Camera, Ground, ImuReference, Robot};
+use linear_algebra::{Isometry3, Orientation2, Orientation3, Rotation3};
 use projection::intrinsic::Intrinsic;
 use ros_z::time::Time;
 pub use types::localization::HeadingConstraint;
-use types::object_detection::RobocupObjectLabel;
 use types::{
     field_dimensions::FieldDimensions,
+    localization::{LocalizationState, LocalizationStatus},
+    object_detection::RobocupObjectLabel,
     visual_localization::{
         AssociationGeometry, FieldMarkAssociation, GlobalLocalizationDebug, VisualAssociationSource,
     },
 };
 
 use crate::{
-    DetectedVisualFeature, DetectedVisualFeatures, GlobalLocalizerParameters,
-    features::filter_detections, global_association::solver, map::LandmarkMap,
+    DetectedVisualFeature, DetectedVisualFeatures, FieldMarkAssociationParameters,
+    GlobalLocalizerParameters, features::filter_detections, global_association::solver,
+    map::LandmarkMap, tracking,
 };
 
 pub(crate) struct PreparedAssociation {
@@ -43,8 +45,21 @@ impl PreparedAssociation {
     }
 }
 
+/// Exposure-time sensor inputs and an optional coherent tracking snapshot.
 #[derive(Clone, Copy)]
-#[allow(dead_code)]
+pub struct AssociationInput<'a> {
+    pub status: &'a LocalizationStatus,
+    pub attitude: Option<Orientation3<ImuReference>>,
+    pub tracking: Option<&'a AssociationGeometry>,
+    pub visual_features: &'a DetectedVisualFeatures,
+    pub robot_to_camera: Isometry3<Robot, Camera>,
+    pub camera_intrinsic: Intrinsic,
+    pub field_dimensions: &'a FieldDimensions,
+    pub time: Time,
+}
+
+/// Pose prediction for an established Tracking state.
+#[derive(Clone, Copy)]
 pub(crate) struct TrackingAssociationInput<'a> {
     pub robot_to_camera: Isometry3<Robot, Camera>,
     pub geometry: &'a AssociationGeometry,
@@ -69,6 +84,65 @@ pub struct AssociationResult {
     pub associations: Vec<FieldMarkAssociation>,
     pub source: VisualAssociationSource,
     pub debug: Option<GlobalLocalizationDebug>,
+}
+
+/// Shared lifecycle dispatch for the robot and simulator. Global matching uses
+/// sensor attitude at exposure; only tracking consumes optimizer geometry.
+pub fn associate_visual_features(
+    input: AssociationInput<'_>,
+    parameters: &FieldMarkAssociationParameters,
+) -> Option<AssociationResult> {
+    if parameters.validate().is_err() {
+        return None;
+    }
+    if input.status.state == LocalizationState::LostTrack && input.time <= input.status.time {
+        return None;
+    }
+    let prepared = PreparedAssociation::new(
+        input.visual_features,
+        input.field_dimensions,
+        parameters.global_localizer,
+    )?;
+    if input.status.state == LocalizationState::Tracking {
+        let geometry = input.tracking.filter(|geometry| {
+            geometry.epoch == input.status.epoch && geometry.generation == input.status.generation
+        });
+        let local = geometry.and_then(|geometry| {
+            let tracking_input = TrackingAssociationInput {
+                geometry,
+                robot_to_camera: input.robot_to_camera,
+                camera_intrinsic: input.camera_intrinsic,
+                time: input.time,
+            };
+            let age = tracking::validated_age(tracking_input, parameters.tracking)?;
+            tracking::associate(tracking_input, parameters, &prepared, age)
+        });
+        if let Some(local) = local {
+            return Some(local);
+        }
+    }
+    let attitude = input.attitude?;
+    let (roll, pitch, yaw) = attitude.euler_angles();
+    let heading = if input.status.state != LocalizationState::Startup {
+        match input.status.heading {
+            Some(reference) => Some(reference.at(input.time, Orientation2::new(f64::from(yaw)))?),
+            None => None,
+        }
+    } else {
+        None
+    };
+    solver::associate(
+        GlobalAssociationInput {
+            visual_features: input.visual_features,
+            robot_to_ground: Rotation3::from_euler_angles(roll, pitch, 0.0),
+            robot_to_camera: input.robot_to_camera,
+            camera_intrinsic: input.camera_intrinsic,
+            field_dimensions: input.field_dimensions,
+            parameters: &parameters.global_localizer,
+            heading,
+        },
+        &prepared,
+    )
 }
 
 /// Guided two-point hypotheses and pixel-space refinement. Crossing substitutions

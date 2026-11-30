@@ -3,7 +3,7 @@ use ndarray::Array2;
 
 /// One zero-benefit dummy per detection permits outliers. Test alternatives by
 /// excluding each winning edge; never silently drop an ambiguous winning edge.
-pub fn unique_assignment(
+pub(crate) fn unique_assignment(
     benefits: &mut Array2<f32>,
     landmarks: usize,
     score_ratio: f32,
