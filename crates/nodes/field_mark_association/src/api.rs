@@ -10,10 +10,10 @@ use types::{
 
 use crate::{
     DetectedVisualFeature, DetectedVisualFeatures, GlobalLocalizerParameters,
-    features::filter_detections, map::LandmarkMap,
+    features::filter_detections, global_association::solver, map::LandmarkMap,
 };
 
-pub struct PreparedAssociation {
+pub(crate) struct PreparedAssociation {
     pub map: LandmarkMap,
     pub detections: Vec<(usize, RobocupObjectLabel, DetectedVisualFeature)>,
 }
@@ -57,4 +57,21 @@ pub struct AssociationResult {
     pub associations: Vec<FieldMarkAssociation>,
     pub source: VisualAssociationSource,
     pub debug: Option<GlobalLocalizationDebug>,
+}
+
+/// Guided two-point hypotheses and pixel-space refinement. Crossing substitutions
+/// require a trusted heading; uncorroborated startup uses exact classes.
+/// Reject near-tied sampled poses, ambiguous fixed-pose assignments and exhausted work.
+/// Without heading, return a representative modulo field half-turn symmetry;
+/// bounded sampling is not an exhaustive uniqueness proof.
+pub fn associate_global_visual_features(
+    input: GlobalAssociationInput<'_>,
+) -> Option<AssociationResult> {
+    input.parameters.validate().ok()?;
+    let prepared = PreparedAssociation::new(
+        input.visual_features,
+        input.field_dimensions,
+        *input.parameters,
+    )?;
+    solver::associate(input, &prepared)
 }

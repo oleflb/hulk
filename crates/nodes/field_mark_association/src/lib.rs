@@ -9,5 +9,7 @@ mod parameters;
 pub use global_association::GlobalAssociationConfig as GlobalLocalizerParameters;
 pub use parameters::{FieldMarkAssociationParameters, TrackingAssociationParameters};
 
-pub use api::{AssociationResult, GlobalAssociationInput, HeadingConstraint, PreparedAssociation};
+pub use api::{
+    AssociationResult, GlobalAssociationInput, HeadingConstraint, associate_global_visual_features,
+};
 pub use features::{DetectedVisualFeature, DetectedVisualFeatures, find_detected_visual_features};
