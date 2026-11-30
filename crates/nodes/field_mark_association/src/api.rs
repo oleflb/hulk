@@ -1,11 +1,14 @@
 use coordinate_systems::{Camera, Ground, Robot};
 use linear_algebra::{Isometry3, Rotation3};
 use projection::intrinsic::Intrinsic;
+use ros_z::time::Time;
 pub use types::localization::HeadingConstraint;
 use types::object_detection::RobocupObjectLabel;
 use types::{
     field_dimensions::FieldDimensions,
-    visual_localization::{FieldMarkAssociation, GlobalLocalizationDebug, VisualAssociationSource},
+    visual_localization::{
+        AssociationGeometry, FieldMarkAssociation, GlobalLocalizationDebug, VisualAssociationSource,
+    },
 };
 
 use crate::{
@@ -38,6 +41,15 @@ impl PreparedAssociation {
         let detections = filter_detections(features, &map, config)?;
         Some(Self { map, detections })
     }
+}
+
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+pub(crate) struct TrackingAssociationInput<'a> {
+    pub robot_to_camera: Isometry3<Robot, Camera>,
+    pub geometry: &'a AssociationGeometry,
+    pub camera_intrinsic: Intrinsic,
+    pub time: Time,
 }
 
 #[derive(Clone, Copy)]
