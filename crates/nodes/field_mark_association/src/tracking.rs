@@ -4,8 +4,7 @@ use nalgebra::{
     Matrix2, Matrix2x3, Matrix2x6, Matrix3, Matrix3x6, Matrix6, SMatrix, SVector, Vector3,
 };
 use ndarray::Array2;
-use types::object_detection::RobocupObjectLabel;
-use types::visual_localization::FieldMarkAssociation;
+use types::{object_detection::RobocupObjectLabel, visual_localization::FieldMarkAssociation};
 
 use crate::{
     AssociationResult, DetectedVisualFeature, FieldMarkAssociationParameters,
@@ -471,7 +470,6 @@ fn project_landmark(
         })
 }
 
-#[allow(dead_code, unused_imports)]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -879,5 +877,188 @@ mod tests {
             }
             assert!(case.associate(&detections).is_none(), "n={n}");
         }
+    }
+
+    #[test]
+    fn joint_work_exhaustion_after_a_winner_rejects_until_every_rival_is_scored() {
+        let class = RobocupObjectLabel::LSpot;
+        for n in 3..=5 {
+            let mut case = MatchingCase::new(0.0);
+            let detections = (0..n)
+                .map(|row| detection(class, point![20.0 * row as f32, 0.0]))
+                .collect::<Vec<_>>();
+            for (row, &(_, feature)) in detections.iter().enumerate() {
+                case.predict(class, row, feature.pixel, Matrix2x6::zeros());
+            }
+            case.parameters.global_localizer.max_work = n;
+            assert_eq!(case.associate(&detections).unwrap().associations.len(), n);
+            case.predict(
+                class,
+                n,
+                point![detections[n - 1].1.pixel.x() + 4.0, 0.0],
+                Matrix2x6::zeros(),
+            );
+            // n attempts find the exact winner, but the last row has one more gated candidate.
+            assert!(case.associate(&detections).is_none());
+            case.parameters.global_localizer.max_work = n + 1;
+            assert_eq!(case.associate(&detections).unwrap().associations.len(), n);
+            // Scoring an unusable rival also fails closed rather than retaining the earlier winner.
+            case.predictions[case.map.landmarks_for_class(class)[n]]
+                .as_mut()
+                .unwrap()
+                .jacobian[(0, 0)] = f64::NAN;
+            assert!(case.associate(&detections).is_none());
+        }
+    }
+
+    #[test]
+    fn five_feature_dense_budget_cannot_return_an_early_unique_winner() {
+        let map = map();
+        let noise = PredictionNoise {
+            pose: Matrix6::identity() * 10000.0,
+            pixel_variance: 4.0,
+        };
+        let class = RobocupObjectLabel::LSpot;
+        let ids = map.landmarks_for_class(class);
+        let detections = [0.0, 40.0, 80.0, 120.0, 160.0].map(|x| detection(class, point![x, 0.0]));
+        let mut predictions = vec![None; map.landmarks.len()];
+        for (&column, x) in ids.iter().zip([
+            0.0, 40.0, 80.0, 120.0, 160.0, 17.0, 68.0, 111.0, 145.0, 206.0, 251.0, 299.0,
+        ]) {
+            predictions[column] = Some(prediction(point![x, 0.0], Matrix2x6::identity(), &noise));
+        }
+        let mut parameters = FieldMarkAssociationParameters::default();
+        let gates = prediction_log_likelihoods(
+            &detections,
+            &map,
+            &predictions,
+            parameters.global_localizer.mahalanobis_gate,
+        )
+        .unwrap();
+        assert!(
+            gates.rows().into_iter().all(|row| row
+                .iter()
+                .filter(|score| score.is_finite())
+                .count()
+                == 12)
+        );
+        // 12 + 12*12 + 12P2*12 + 12P3*12 + 12P4*12 attempts, including duplicate IDs.
+        // The first complete assignment is the unique winner; all 95,040 must still be scored.
+        for budget in [100_000, 160_139, 160_140] {
+            parameters.global_localizer.max_work = budget;
+            let result = match_predictions(&detections, &map, &predictions, &noise, &parameters);
+            assert_eq!(result.is_some(), budget == 160_140, "budget={budget}");
+            if let Some(result) = result {
+                for (row, association) in result.associations.iter().enumerate() {
+                    assert_eq!(association.field_point.xy(), map.landmarks[ids[row]].xy);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn single_prior_covariance_matches_finite_differences() {
+        use nalgebra::{Matrix2x6, Translation3, UnitQuaternion};
+        use types::{localization::PoseEstimate, visual_localization::AssociationGeometry};
+
+        let pose = |translation: [f32; 3], angles: [f32; 3]| {
+            nalgebra::Isometry3::from_parts(
+                Translation3::from(Vector3::from(translation)),
+                UnitQuaternion::from_euler_angles(angles[0], angles[1], angles[2]),
+            )
+        };
+        let local = pose([-1.0, 0.5, 0.7], [0.1, -0.15, 0.6]);
+        let alignment = pose([0.7, -0.2, 0.0], [0.0, 0.0, 0.5]);
+        let field_pose = alignment * local;
+        let factor = Matrix6::from_fn(|r, c| {
+            if r == c {
+                0.02 + r as f32 * 0.005
+            } else if c < r {
+                0.01 * (r + c + 1) as f32 / 6.0
+            } else {
+                0.0
+            }
+        });
+        let covariance = factor * factor.transpose();
+        let estimate = PoseEstimate {
+            pose: Isometry3::wrap(field_pose.cast()),
+            covariance: covariance.cast(),
+        };
+        let geometry = AssociationGeometry {
+            generation: 0,
+            epoch: 0,
+            estimate,
+            last_successful_solve: ros_z::time::Time::zero(),
+        };
+        let input = AssociationInput {
+            robot_to_camera: Isometry3::wrap(pose([0.15, 0.07, 0.08], [3.0, 0.05, -0.1]).inverse()),
+            geometry: &geometry,
+            camera_intrinsic: projection::intrinsic::Intrinsic::new(
+                nalgebra::vector![430.0, 520.0],
+                point![320.0, 240.0],
+            ),
+            time: ros_z::time::Time::zero(),
+        };
+        let point = point![0.5, -0.3, 0.0];
+        let parameters = FieldMarkAssociationParameters::default();
+        let process = process_covariance(estimate.pose, 0.7, &parameters);
+        let noise = PredictionNoise {
+            pose: covariance.cast::<f64>() + process,
+            pixel_variance: 2.3_f64.powi(2),
+        };
+        let projected = project_landmark(point, input, &noise).unwrap();
+        let pixel = projected.pixel;
+        let actual = projected.covariance;
+        let project = |pose: nalgebra::Isometry3<f64>| {
+            let p = input.robot_to_camera.inner.cast::<f64>()
+                * pose.inverse()
+                * point.inner.cast::<f64>();
+            nalgebra::vector![430.0 * p.x / p.z + 320.0, 520.0 * p.y / p.z + 240.0]
+        };
+        let jacobian = Matrix2x6::<f64>::from_columns(&std::array::from_fn::<_, 6, _>(|axis| {
+            let sample = |step| {
+                let mut tangent = Vector3::<f64>::zeros();
+                tangent[axis % 3] = step;
+                let perturbation = if axis < 3 {
+                    nalgebra::Isometry3::rotation(tangent)
+                } else {
+                    nalgebra::Isometry3::translation(tangent.x, tangent.y, tangent.z)
+                };
+                project(field_pose.cast::<f64>() * perturbation)
+            };
+            (sample(1.0e-5) - sample(-1.0e-5)) / 2.0e-5
+        }));
+        assert!((projected.jacobian - jacobian).norm() < projected.jacobian.norm() * 0.0002);
+        let expected = jacobian * noise.pose * jacobian.transpose()
+            + Matrix2::identity() * noise.pixel_variance;
+        assert!(
+            (pixel.coords().inner - project(field_pose.cast::<f64>()).cast::<f32>()).norm() < 0.001
+        );
+        assert!(
+            (actual - expected).norm() < expected.norm() * 0.0002,
+            "actual {actual}, expected {expected}"
+        );
+        let without_correlations =
+            jacobian * Matrix6::from_diagonal(&noise.pose.diagonal()) * jacobian.transpose()
+                + Matrix2::identity() * noise.pixel_variance;
+        assert!((actual - without_correlations).norm() > expected.norm() * 0.01);
+    }
+
+    #[test]
+    fn assignment_is_one_to_one_and_rejects_near_tied_rematching() {
+        let mut benefits = array![
+            [0.9, 0.8, 0.0, 0.0, 0.0, 0.0],
+            [0.89, 0.1, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.9, 0.0, 0.0, 0.0],
+        ];
+        let pairs = unique_assignment(&mut benefits, 3, 1.05).unwrap();
+        assert_eq!(pairs, vec![(0, 1), (1, 0), (2, 2)]);
+        benefits[(1, 1)] = 0.8;
+        assert!(unique_assignment(&mut benefits, 3, 1.05).is_none());
+        benefits[(0, 1)] = 0.0;
+        assert_eq!(
+            unique_assignment(&mut benefits, 3, 1.05).unwrap(),
+            vec![(0, 0), (1, 1), (2, 2)]
+        );
     }
 }
