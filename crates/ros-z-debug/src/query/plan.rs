@@ -95,6 +95,8 @@ pub enum Selection {
     Window { before: Duration, after: Duration },
     /// Latest eligible record within the inclusive lookback interval.
     LatestWithin { age: Duration },
+    /// Attached input: latest at the presentation cursor rather than the primary sample.
+    LatestAtCursor,
 }
 
 impl Selection {
@@ -546,8 +548,12 @@ impl QueryPlan {
                                     return Err(query_error("plan input source mismatch"));
                                 }
                             }
-                            if !valid_selection(records, frame.primary.record.time, &spec.selection)
-                            {
+                            let at = if matches!(spec.selection, Selection::LatestAtCursor) {
+                                result.cursor
+                            } else {
+                                frame.primary.record.time
+                            };
+                            if !valid_selection(records, at, &spec.selection) {
                                 return Err(query_error("invalid attached selection"));
                             }
                         }
@@ -789,7 +795,27 @@ fn plan_range(
             plan_range(a, sources, views, cursor),
             plan_range(b, sources, views, cursor),
         ),
-        Node::Attach { primary, .. } => plan_range(primary, sources, views, cursor),
+        Node::Attach { primary, inputs } => {
+            let mut range = plan_range(primary, sources, views, cursor);
+            for input in inputs
+                .iter()
+                .filter(|input| matches!(input.selection, Selection::LatestAtCursor))
+            {
+                for topic in &input.source.0 {
+                    let i = sources
+                        .iter()
+                        .position(|source| source == topic)
+                        .expect("collected source");
+                    if let SourceState::Ready(view) = &views[i] {
+                        range = intersect(
+                            range,
+                            selection_range(view.index.as_ref(), cursor, &Selection::latest()),
+                        );
+                    }
+                }
+            }
+            range
+        }
     }
 }
 
@@ -995,7 +1021,13 @@ impl<'a> Evaluator<'a> {
                             let inputs = inputs
                                 .iter()
                                 .map(|input| {
-                                    self.select(&input.source, primary.time, &input.selection, &[])
+                                    let at = if matches!(input.selection, Selection::LatestAtCursor)
+                                    {
+                                        self.cursor
+                                    } else {
+                                        primary.time
+                                    };
+                                    self.select(&input.source, at, &input.selection, &[])
                                 })
                                 .collect();
                             Frame { primary, inputs }
@@ -1100,6 +1132,7 @@ fn select_indices(
     }
     let (start, end, reverse, count) = match selection {
         Selection::AtOrBefore { count } => (0, upper, true, count.get()),
+        Selection::LatestAtCursor => (0, upper, true, 1),
         Selection::LatestWithin { age } => (
             index.partition_point(&|time| time < at.saturating_sub(*age)),
             upper,
@@ -1231,9 +1264,18 @@ fn validate_node(node: &Node, remaining: &mut usize) -> Result<Kind> {
             source: input,
             at,
             required,
-            ..
+            selection,
         } => {
             source(input)?;
+            if matches!(selection, Selection::LatestAtCursor)
+                || required
+                    .iter()
+                    .any(|input| matches!(input.selection, Selection::LatestAtCursor))
+            {
+                return Err(query_error(
+                    "LatestAtCursor is only supported on attached inputs",
+                ));
+            }
             if required.len() > 32 {
                 return Err(query_error("too many required inputs"));
             }
@@ -1294,6 +1336,9 @@ fn valid_selection(records: &[Sample], at: Time, selection: &Selection) -> bool 
             records.len() <= count.get() && records.iter().all(|r| r.record.time > at)
         }
         Selection::Exact => records.len() <= 1 && records.iter().all(|r| r.record.time == at),
+        Selection::LatestAtCursor => {
+            records.len() <= 1 && records.iter().all(|r| r.record.time <= at)
+        }
         Selection::LatestWithin { age } => {
             records.len() <= 1
                 && records

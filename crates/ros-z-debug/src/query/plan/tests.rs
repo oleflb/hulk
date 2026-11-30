@@ -282,7 +282,10 @@ fn frame_plan_matches_available_data_and_fixed_plan_preserves_missing_detections
     assert!(matches!(&frames[0].inputs[2], State::Failed(_)));
     let delayed = images
         .latest_within(cursor(), Duration::from_nanos(10), &inputs[..2])
-        .attach([exact_input("/objects")])
+        .attach([InputSpec {
+            source: objects.clone(),
+            selection: Selection::LatestAtCursor,
+        }])
         .plan();
     let mut loss = data;
     loss[1] = ("/objects", &[10, 20, 29]);
@@ -291,7 +294,7 @@ fn frame_plan_matches_available_data_and_fixed_plan_preserves_missing_detections
     };
     assert_eq!(frames[0].primary.record.time, Time::from_nanos(20));
     assert!(
-        matches!(&frames[0].inputs[0], State::Ready(records) if records[0].record.time == Time::from_nanos(20))
+        matches!(&frames[0].inputs[0], State::Ready(records) if records[0].record.time == Time::from_nanos(29))
     );
     assert!(
         matches!(evaluate(&delayed, &loss, 31).state, State::Ready(Value::Frames(frames)) if frames.is_empty())
