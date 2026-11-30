@@ -32,6 +32,20 @@ pub(crate) struct Detection {
     pub xy: Vector2<f32>,
 }
 
+#[cfg(test)]
+pub(crate) fn preprocess(
+    input: GlobalAssociationInput<'_>,
+) -> Option<(LandmarkMap, Vec<Detection>, usize)> {
+    input.parameters.validate().ok()?;
+    let prepared = PreparedAssociation::new(
+        input.visual_features,
+        input.field_dimensions,
+        *input.parameters,
+    )?;
+    let detections = project_detections(input, &prepared)?;
+    Some((prepared.map, detections, prepared.detections.len()))
+}
+
 /// Exposure-time tilt only: no optimizer translation or assumed standing height.
 fn project_detections(
     input: GlobalAssociationInput<'_>,
