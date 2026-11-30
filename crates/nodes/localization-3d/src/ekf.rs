@@ -1,6 +1,6 @@
 use booster::ImuState;
 use color_eyre::{Result, eyre::ensure};
-use nalgebra::{Isometry3, Matrix3, SMatrix, UnitQuaternion, Vector3};
+use nalgebra::{Isometry3, Matrix3, SMatrix, SVector, UnitQuaternion, Vector3};
 use ros_z::time::Time;
 
 pub mod lie;
@@ -10,6 +10,15 @@ mod tests;
 
 pub use state::State;
 use state::*;
+
+// Chi-squared gates for squared normalized innovations: residual dimension and quantile.
+const CHI_SQUARED_1D_999: f64 = 10.83;
+const CHI_SQUARED_3D_999: f64 = 16.3;
+
+struct Innovation<const M: usize> {
+    cross: SMatrix<f64, DIM, M>,
+    factor: nalgebra::Cholesky<f64, nalgebra::Const<M>>,
+}
 
 impl State {
     /// Propagate to a source timestamp using the IMU sample held from the previous time.
@@ -149,5 +158,95 @@ impl State {
         self.covariance
             .fixed_view_mut::<21, 9>(9, 0)
             .copy_from(&unchanged.transpose());
+    }
+
+    fn gated_innovation<const M: usize>(
+        &self,
+        h: SMatrix<f64, M, DIM>,
+        residual: SVector<f64, M>,
+        noise: SMatrix<f64, M, M>,
+        gate: f64,
+    ) -> Option<Innovation<M>> {
+        let cross = self.covariance * h.transpose();
+        let covariance = h * cross + noise;
+        let factor = covariance.cholesky()?;
+        if !residual.iter().all(|v| v.is_finite()) || residual.dot(&factor.solve(&residual)) > gate
+        {
+            return None;
+        }
+        Some(Innovation { cross, factor })
+    }
+
+    fn correct<const M: usize>(
+        &mut self,
+        h: SMatrix<f64, M, DIM>,
+        residual: SVector<f64, M>,
+        noise: SMatrix<f64, M, M>,
+        gate: f64,
+    ) {
+        let Some(Innovation { cross, factor, .. }) =
+            self.gated_innovation(h, residual, noise, gate)
+        else {
+            return;
+        };
+        let gain = factor.solve(&cross.transpose()).transpose();
+        let step = gain * residual;
+        if !step.iter().all(|x| x.is_finite()) {
+            return;
+        }
+        self.covariance = (self.covariance - gain * cross.transpose()).symmetric_part();
+        self.inject(&step);
+    }
+
+    pub fn observe_up(&mut self, up: Vector3<f64>, dt: f64) {
+        let inverse = self
+            .robot_to_local()
+            .inner
+            .rotation
+            .inverse()
+            .to_rotation_matrix();
+        let mut h = SMatrix::<f64, 3, DIM>::zeros();
+        h.fixed_view_mut::<3, 3>(0, ROTATION)
+            .copy_from(&(inverse.matrix() * Vector3::z().cross_matrix()));
+        let p = &self.parameters.imu;
+        self.correct(
+            h,
+            up - inverse * Vector3::z(),
+            Matrix3::identity() * (p.tilt_sigma.powi(2) * p.reference_duration.as_secs_f64() / dt),
+            CHI_SQUARED_3D_999,
+        );
+    }
+
+    /// A kinematic delta certifies a continuous support interval. At its endpoint
+    /// use the lower sole to constrain height in both directions. Without contact
+    /// evidence, soles only constrain penetration (the robot may be airborne).
+    pub fn observe_feet(&mut self, feet: [Vector3<f64>; 2], supported: bool) {
+        let pose = self.robot_to_local().inner;
+        if supported {
+            let [left, right] = feet.map(|foot| pose.rotation * foot + pose.translation.vector);
+            let contact = if left.z < right.z { left } else { right };
+            self.correct_foot_height(contact, CHI_SQUARED_1D_999);
+        } else {
+            for foot in feet {
+                let pose = self.robot_to_local().inner;
+                let point = pose.rotation * foot + pose.translation.vector;
+                if point.z < 0.0 {
+                    self.correct_foot_height(point, f64::INFINITY);
+                }
+            }
+        }
+    }
+
+    fn correct_foot_height(&mut self, point: Vector3<f64>, gate: f64) {
+        let mut h = SMatrix::<f64, 1, DIM>::zeros();
+        h.fixed_view_mut::<1, 3>(0, ROTATION)
+            .copy_from(&(-point.cross_matrix().row(2)));
+        h[(0, POSITION + 2)] = 1.0;
+        self.correct(
+            h,
+            nalgebra::vector![-point.z],
+            nalgebra::Matrix1::new(self.parameters.model.foot_sigma.powi(2)),
+            gate,
+        );
     }
 }

@@ -1,6 +1,5 @@
 use coordinate_systems::{Local, Robot};
 use linear_algebra::{Isometry3, Vector3};
-#[cfg(test)]
 use nalgebra::Vector6;
 use nalgebra::{Isometry3 as Pose, SMatrix, SVector, Translation3, UnitQuaternion};
 use ros_z::time::Time;
@@ -129,7 +128,6 @@ impl State {
     }
 
     /// Reset covariance into the tangent at the updated nominal value.
-    #[cfg(test)]
     fn reset<const N: usize>(&mut self, offset: usize, jacobian: SMatrix<f64, N, N>) {
         let rows = jacobian * self.covariance.fixed_rows::<N>(offset);
         self.covariance.fixed_rows_mut::<N>(offset).copy_from(&rows);
@@ -139,7 +137,6 @@ impl State {
             .copy_from(&cols);
     }
 
-    #[cfg(test)]
     pub(super) fn inject(&mut self, delta: &SVector<f64, DIM>) {
         let theta = delta.fixed_rows::<3>(ROTATION).into_owned();
         if delta.fixed_rows::<9>(0).norm_squared() != 0.0 {
