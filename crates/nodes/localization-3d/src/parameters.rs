@@ -223,3 +223,252 @@ pub struct Localization3dParameters {
     /// Time without a newly acknowledged, valid visual reprojection before tracking is lost.
     pub visual_tracking_timeout: Duration,
 }
+
+impl Localization3dParameters {
+    /// Diagnostic cadence and runtime acceptance/lifecycle gates can change live.
+    pub(crate) fn validate_update(&self, candidate: &Self) -> Result<(), String> {
+        candidate.validate()?;
+        let mut live = self.clone();
+        live.diagnostic_interval = candidate.diagnostic_interval;
+        live.visual = candidate.visual.clone();
+        live.recovery_height_gate = candidate.recovery_height_gate;
+        live.max_tilt_error = candidate.max_tilt_error;
+        live.max_heading_error = candidate.max_heading_error;
+        live.max_heading_reference_drift_per_second =
+            candidate.max_heading_reference_drift_per_second;
+        live.tracking_timeout = candidate.tracking_timeout;
+        live.visual_tracking_timeout = candidate.visual_tracking_timeout;
+        if &live != candidate {
+            return Err(
+                "localization timing, model, calibration, noise and input changes require restart"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate(&self) -> std::result::Result<(), String> {
+        let t = &self.timing;
+        for duration in [
+            t.announcement_lag,
+            t.max_imu_gap,
+            t.max_camera_gap,
+            t.startup_kinematics_freshness,
+            self.diagnostic_interval,
+            self.imu.reference_duration,
+        ] {
+            if duration.is_zero() || duration.as_nanos() > i64::MAX as u128 {
+                return Err(
+                    "timing durations must be positive and representable in signed nanoseconds"
+                        .into(),
+                );
+            }
+        }
+        let m = &self.model;
+        let v = &self.visual;
+        if ![
+            m.gravity,
+            v.min_reprojection_depth,
+            f64::from(v.min_detection_separation_px),
+            v.min_downward_ray,
+            self.recovery_height_gate,
+        ]
+        .into_iter()
+        .all(positive_finite)
+        {
+            return Err("gravity and visual gates must be finite and positive".into());
+        }
+        if v.min_landmark_separation_m <= 0.0 || !v.min_landmark_separation_m.powi(2).is_normal() {
+            return Err(
+                "landmark separation must be positive with a representable f32 square".into(),
+            );
+        }
+        let imu = &self.imu;
+        if ![
+            m.foot_sigma,
+            m.visual_odometry_sigma,
+            m.alignment_translation_random_walk,
+            m.alignment_yaw_random_walk,
+            v.max_rms_px,
+            self.initial_height_sigma,
+            self.initial_velocity_sigma,
+            imu.gyroscope_noise_density,
+            imu.integration_noise_density,
+            imu.tilt_sigma,
+            self.imu_bias.accelerometer_initial_sigma,
+            self.imu_bias.gyroscope_initial_sigma,
+            self.imu_bias.accelerometer_random_walk,
+            self.imu_bias.gyroscope_random_walk,
+        ]
+        .into_iter()
+        .all(positive_with_normal_square)
+        {
+            return Err(
+                "uncertainties and maximum RMS must be positive with representable squares".into(),
+            );
+        }
+        if v.min_associations < 3 || v.max_associations < v.min_associations {
+            return Err("invalid visual association limits".into());
+        }
+        let i = &self.inputs;
+        if [i.imu_queue, i.camera_cache, i.field_cache].contains(&0) {
+            return Err("input queue/cache capacities must be positive".into());
+        }
+        if ![self.max_heading_error, self.max_tilt_error]
+            .into_iter()
+            .all(|angle| angle > 0.0 && angle < std::f64::consts::FRAC_PI_2)
+        {
+            return Err("heading and tilt errors must be in (0, pi/2)".into());
+        }
+        if !self.max_heading_reference_drift_per_second.is_finite()
+            || self.max_heading_reference_drift_per_second < 0.0
+        {
+            return Err("heading drift must be finite and >= 0".into());
+        }
+        if let Some(noise) = &self.kinematic_odometry_noise
+            && (!noise
+                .position_sigma
+                .iter()
+                .copied()
+                .all(positive_with_normal_square)
+                || !noise
+                    .translation_variance_per_second
+                    .iter()
+                    .copied()
+                    .all(positive_finite))
+        {
+            return Err("kinematic odometry noise must be finite and > 0".into());
+        }
+        if let Some(accel) = &self.accelerometer
+            && (!accel
+                .bias
+                .inner
+                .iter()
+                .chain(accel.position.inner.iter())
+                .all(|v| v.is_finite())
+                || !accel.scale.iter().copied().all(positive_finite)
+                || !positive_with_normal_square(accel.noise_density))
+        {
+            return Err("invalid accelerometer calibration or noise density".into());
+        }
+        if !positive_finite(self.accelerometer_process_noise_variance) {
+            return Err("accelerometer_process_noise_variance must be finite and > 0".to_string());
+        }
+        if !positive_finite(self.visual_feature_noise_variance) {
+            return Err("visual_feature_noise_variance must be finite and > 0".to_string());
+        }
+        for (name, timeout) in [
+            ("tracking_timeout", self.tracking_timeout),
+            ("visual_tracking_timeout", self.visual_tracking_timeout),
+        ] {
+            if timeout.is_zero() || timeout.as_nanos() > i64::MAX as u128 {
+                return Err(format!(
+                    "{name} must be positive and representable in signed nanoseconds"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn positive_finite(value: f64) -> bool {
+    value > 0.0 && value.is_finite()
+}
+
+fn positive_with_normal_square(value: f64) -> bool {
+    value > 0.0 && value.powi(2).is_normal()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deployed_config_and_restart_required_settings() {
+        let configured: Localization3dParameters = json5::from_str(include_str!(
+            "../../../../etc/parameters/base/localization3d.json5"
+        ))
+        .unwrap();
+        configured.validate().unwrap();
+        assert_eq!(
+            configured.timing.announcement_lag,
+            Duration::from_millis(40)
+        );
+        let mut update = configured.clone();
+        update.diagnostic_interval = Duration::from_millis(50);
+        assert!(configured.validate_update(&update).is_ok());
+        update.timing.announcement_lag = Duration::from_millis(50);
+        assert!(configured.validate_update(&update).is_err());
+        let mut invalid = configured.clone();
+        invalid.visual.min_associations = 2;
+        assert!(invalid.validate().is_err());
+        invalid = configured.clone();
+        invalid.inputs.imu_queue = 0;
+        assert!(invalid.validate().is_err());
+        let mut long_timeout = configured;
+        long_timeout.tracking_timeout = Duration::from_secs(48 * 3600);
+        assert!(long_timeout.validate().is_ok());
+        long_timeout.tracking_timeout = Duration::MAX;
+        assert!(long_timeout.validate().is_err());
+    }
+
+    #[test]
+    fn validation_rejects_invalid_noise_and_timer_ranges() {
+        let mut parameters: Localization3dParameters = json5::from_str(include_str!(
+            "../../../../etc/parameters/base/localization3d.json5"
+        ))
+        .unwrap();
+        parameters.timing = TimingParameters::default();
+        parameters.kinematic_odometry_noise = Some(Default::default());
+        parameters.accelerometer = None;
+        parameters.visual_feature_noise_variance = 10000.0;
+        assert!(parameters.validate().is_ok());
+        for value in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let mut invalid = parameters.clone();
+            invalid.imu_bias.accelerometer_initial_sigma = value;
+            assert!(invalid.validate().is_err());
+            invalid = parameters.clone();
+            invalid.imu_bias.gyroscope_random_walk = value;
+            assert!(invalid.validate().is_err());
+        }
+        let mut calibrated = parameters.clone();
+        calibrated.accelerometer = Some(AccelerometerParameters::default());
+        assert!(calibrated.validate().is_ok());
+        calibrated.accelerometer.as_mut().unwrap().scale.x = 0.0;
+        assert!(calibrated.validate().is_err());
+        calibrated.accelerometer = Some(AccelerometerParameters {
+            noise_density: f64::NAN,
+            ..Default::default()
+        });
+        assert!(calibrated.validate().is_err());
+        for error in [0.0, f64::NAN, std::f64::consts::FRAC_PI_2] {
+            let mut invalid = parameters.clone();
+            invalid.max_heading_error = error;
+            assert!(invalid.validate().is_err());
+        }
+        for drift in [-1.0, f64::INFINITY, f64::NAN] {
+            let mut invalid = parameters.clone();
+            invalid.max_heading_reference_drift_per_second = drift;
+            assert!(invalid.validate().is_err());
+        }
+        let mut tiny_noise = parameters.clone();
+        tiny_noise.accelerometer_process_noise_variance = 1.0e-250;
+        assert!(tiny_noise.validate().is_ok());
+        tiny_noise.imu.integration_noise_density = 1.0e-250;
+        assert!(tiny_noise.validate().is_err());
+        let mut invalid = parameters.clone();
+        invalid.visual_feature_noise_variance = f64::INFINITY;
+        assert!(invalid.validate().is_err());
+        for timeout in [Duration::ZERO, Duration::MAX] {
+            invalid = parameters.clone();
+            invalid.diagnostic_interval = timeout;
+            assert!(invalid.validate().is_err());
+            invalid = parameters.clone();
+            invalid.tracking_timeout = timeout;
+            assert!(invalid.validate().is_err());
+            invalid = parameters.clone();
+            invalid.visual_tracking_timeout = timeout;
+            assert!(invalid.validate().is_err());
+        }
+    }
+}
