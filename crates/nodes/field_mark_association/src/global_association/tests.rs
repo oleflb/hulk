@@ -932,6 +932,191 @@ fn global_detection_order_preserves_correspondences_up_to_a_common_halfturn() {
     }
 }
 
+#[test]
+fn pixel_uncertainty_reaching_horizon_is_rejected() {
+    let geometry = geometry();
+    let features = DetectedVisualFeatures {
+        penalty_spots: vec![DetectedVisualFeature {
+            pixel: point![320.0, 235.0],
+            confidence: 1.0,
+        }],
+        ..Default::default()
+    };
+    let mut input = input(&features, &geometry);
+    input.robot_to_camera = Isometry3::wrap(nalgebra::Isometry3::rotation(vector![
+        std::f32::consts::FRAC_PI_2,
+        0.0,
+        0.0
+    ]))
+    .inverse();
+    let config = GlobalAssociationConfig {
+        detection_pixel_sigma: 0.1,
+        imu_tilt_sigma: 0.0001,
+        ..Default::default()
+    };
+    assert_eq!(
+        solver::preprocess(global_input(input, &config))
+            .unwrap()
+            .1
+            .len(),
+        1
+    );
+    assert!(
+        solver::preprocess(global_input(
+            input,
+            &GlobalAssociationConfig {
+                detection_pixel_sigma: 2.0,
+                ..config
+            }
+        ))
+        .unwrap()
+        .1
+        .is_empty()
+    );
+}
+
+#[test]
+fn tracking_rejects_invalid_covariance_future_solve_and_ambiguous_assignment() {
+    let mut geometry = geometry();
+    let features = project(stationary_three(), &geometry);
+    let parameters = FieldMarkAssociationParameters::default();
+    let mut invalid_covariances = vec![SMatrix::identity() * f64::NAN, -SMatrix::identity()];
+    let mut nonsymmetric = SMatrix::identity();
+    nonsymmetric[(0, 1)] = 0.1;
+    invalid_covariances.push(nonsymmetric);
+    let mut indefinite = SMatrix::identity();
+    indefinite[(0, 1)] = 2.0;
+    indefinite[(1, 0)] = 2.0;
+    invalid_covariances.push(indefinite);
+    for covariance in invalid_covariances {
+        geometry.estimate.covariance = covariance;
+        assert!(associate_visual_features(input(&features, &geometry), &parameters).is_none());
+    }
+    geometry.estimate = tracking_estimate(0.0001);
+    let mut future = input(&features, &geometry);
+    future.time = Time::from_nanos(999_999_999);
+    assert!(associate_visual_features(future, &parameters).is_none());
+    geometry.estimate = tracking_estimate(1.0);
+    let field = FieldDimensions::SPL_2025;
+    let features = project(
+        [
+            stationary_three()[0],
+            stationary_three()[1],
+            (
+                RobocupObjectLabel::XSpot,
+                point![0.0, field.center_circle_diameter / 4.0],
+            ),
+        ],
+        &geometry,
+    );
+    assert!(associate_visual_features(input(&features, &geometry), &parameters).is_none());
+}
+
+#[test]
+fn global_never_certifies_a_seed_subset_with_a_competing_penalty() {
+    let geometry = geometry();
+    let config = calibrated_parameters().global_localizer;
+    let mut features = project(
+        stationary_three()
+            .into_iter()
+            .chain([(RobocupObjectLabel::PenaltySpot, point![5.8, 0.0])]),
+        &geometry,
+    );
+    for confidences in [[0.4, 0.95], [0.95, 0.4]] {
+        for (feature, confidence) in features.penalty_spots.iter_mut().zip(confidences) {
+            feature.confidence = confidence;
+        }
+        assert_eq!(
+            solver::preprocess(global_input(input(&features, &geometry), &config))
+                .unwrap()
+                .1
+                .len(),
+            4
+        );
+        assert!(
+            associate_global_visual_features(global_input(input(&features, &geometry), &config))
+                .is_none()
+        );
+    }
+    // Each competing triple alone is certifiable; retaining both must not silently omit either.
+    for penalty in features.penalty_spots.clone() {
+        let triple = DetectedVisualFeatures {
+            goalposts: features.goalposts.clone(),
+            penalty_spots: vec![penalty],
+            ..Default::default()
+        };
+        assert_eq!(
+            associate_global_visual_features(global_input(input(&triple, &geometry), &config))
+                .unwrap()
+                .associations
+                .len(),
+            3
+        );
+    }
+}
+
+#[test]
+fn tracking_joint_assignment_keeps_plausible_rivals_outside_the_distance_limit() {
+    let mut geometry = geometry();
+    geometry.estimate.pose.inner.translation.vector.y = 0.375;
+    let features = project(
+        [
+            stationary_three()[0],
+            stationary_three()[1],
+            stationary_three()[2],
+            (RobocupObjectLabel::XSpot, point![0.0, 0.365]),
+        ],
+        &geometry,
+    );
+    let mut parameters = FieldMarkAssociationParameters::default();
+    parameters.tracking.max_pixel_distance = 340.0;
+    // The center and +y crossing have mirror-symmetric image covariances about robot y=0.375.
+    // This observation is 332 pixels from the center and 350 from its plausible rival.
+    // Pruning that rival at the output ceiling would falsely certify the center match.
+    geometry.estimate = tracking_estimate(1.0);
+    geometry.estimate.pose.inner.translation.vector.y = 0.375;
+    assert!(associate_visual_features(input(&features, &geometry), &parameters).is_none());
+}
+
+#[test]
+fn tracking_high_covariance_keeps_distinct_opponent_landmarks_and_exact_age_horizon() {
+    let mut geometry = geometry();
+    let features = project(stationary_three(), &geometry);
+    let expected = [
+        features.goalposts[0],
+        features.goalposts[1],
+        features.penalty_spots[0],
+    ]
+    .into_iter()
+    .zip(stationary_three())
+    .map(|(feature, (_, point))| (feature.pixel, point))
+    .collect::<Vec<_>>();
+    let parameters = FieldMarkAssociationParameters::default();
+    geometry.estimate.covariance = sparse_retained_covariance();
+    for (age, expected_count) in [
+        (std::time::Duration::from_millis(3100), 3),
+        (parameters.tracking.max_age, 3),
+        (
+            parameters.tracking.max_age + std::time::Duration::from_nanos(1),
+            0,
+        ),
+    ] {
+        let mut input = input(&features, &geometry);
+        input.time = input.time + age;
+        let result = associate_visual_features(input, &parameters);
+        if expected_count == 0 {
+            assert!(result.is_none(), "age={age:?}");
+            continue;
+        }
+        let result = result.unwrap();
+        assert_eq!(result.associations.len(), expected_count, "age={age:?}");
+        for association in &result.associations {
+            assert!(expected.contains(&(association.detection, association.field_point.xy())));
+            assert!(association.field_point.x() > 0.0);
+        }
+    }
+}
+
 fn sparse_retained_covariance() -> nalgebra::Matrix6<f64> {
     // Retained diagonal from the real sparse simulator immediately before loss at 7.9 s.
     SMatrix::from_diagonal(&nalgebra::Vector6::new(
