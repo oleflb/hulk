@@ -244,6 +244,54 @@ fn clone_covariance_and_interleaved_stream_gaps() {
 }
 
 #[test]
+fn field_updates_are_gauge_independent_and_never_move_local() {
+    let field = Isometry3::translation(0.02, 0., 1.);
+    let image = image();
+    let mut reference: Option<(nalgebra::Matrix4<f64>, Matrix6<f64>)> = None;
+    for local in [
+        Isometry3::translation(0., 0., 1.),
+        Isometry3::new(Vector3::new(2., 3., 1.), Vector3::z() * 3.13),
+    ] {
+        let mut s = filter(local);
+        let local_before = s.local_estimate();
+        let mut startup = image.clone();
+        for mark in &mut startup.associations {
+            mark.detection.inner.x -= 8.0;
+        }
+        assert!(s.initialize_alignment(field.framed_transform(), &startup));
+        let mut updated = s.corrected_by_marks(&image).unwrap();
+        assert_eq!(local_before, updated.local_estimate());
+        let estimate = updated.field_estimate().unwrap();
+        assert!(estimate.pose.inner.translation.x.abs() < 0.02);
+        if let Some((pose, covariance)) = reference {
+            assert!((estimate.pose.inner.to_homogeneous() - pose).amax() < 1e-9);
+            assert!((estimate.covariance - covariance).amax() < 1e-9);
+        }
+        reference = Some((estimate.pose.inner.to_homogeneous(), estimate.covariance));
+        let mut bad = image.clone();
+        bad.associations.last_mut().unwrap().detection = point![1e6, 0.];
+        assert!(updated.corrected_by_marks(&bad).is_none());
+        assert!(updated.initialize_alignment(field.framed_transform(), &image));
+        assert_eq!(local_before, updated.local_estimate());
+    }
+}
+
+#[test]
+fn field_correction_rejects_duplicate_marks() {
+    let field = Isometry3::translation(0., 0., 1.);
+    let mut s = filter(field);
+    let mut frame = image();
+    assert!(s.initialize_alignment(field.framed_transform(), &frame));
+
+    frame.source = VisualAssociationSource::Tracking;
+    frame.associations.truncate(1);
+    assert!(s.corrected_by_marks(&frame).is_some());
+
+    frame.associations.push(frame.associations[0]);
+    assert!(s.corrected_by_marks(&frame).is_none());
+}
+
+#[test]
 fn rotations_cross_pi_without_discontinuity() {
     let mut s = filter(Isometry3::rotation(
         Vector3::z() * (std::f64::consts::PI - 0.001),
