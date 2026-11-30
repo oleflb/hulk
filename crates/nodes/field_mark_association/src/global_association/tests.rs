@@ -569,6 +569,142 @@ fn halfturn_equivalence_survives_center_landmarks_and_detection_reordering() {
     }
 }
 
+#[test]
+fn translated_triangle_orbits_are_rejected() {
+    let geometry = geometry();
+    let field = FieldDimensions {
+        penalty_area_length: FieldDimensions::SPL_2025.goal_box_area_length,
+        ..FieldDimensions::SPL_2025
+    };
+    // Translation by -(goal_box_width + penalty_box_width)/2 yields another L,T,T
+    // triangle on the same goal line, with identical edge lengths AND chirality.
+    let features = project(
+        [
+            (
+                RobocupObjectLabel::LSpot,
+                field.goal_box_corner(Half::Opponent, Side::Left),
+            ),
+            (
+                RobocupObjectLabel::TSpot,
+                field.goal_box_goal_line_intersection(Half::Opponent, Side::Left),
+            ),
+            (
+                RobocupObjectLabel::TSpot,
+                field.penalty_box_goal_line_intersection(Half::Opponent, Side::Left),
+            ),
+        ],
+        &geometry,
+    );
+    let config = calibrated_parameters().global_localizer;
+    let mut input = input(&features, &geometry);
+    input.field_dimensions = &field;
+    assert!(associate_global_visual_features(global_input(input, &config)).is_none());
+}
+
+#[test]
+fn collinear_and_duplicate_seeds_do_not_certify() {
+    let geometry = geometry();
+    let field = FieldDimensions::SPL_2025;
+    let features = project(
+        [
+            (RobocupObjectLabel::XSpot, field.center()),
+            (RobocupObjectLabel::XSpot, field.x_crossing(Side::Left)),
+            (RobocupObjectLabel::XSpot, field.x_crossing(Side::Right)),
+        ],
+        &geometry,
+    );
+    assert!(
+        associate_global_visual_features(global_input(
+            input(&features, &geometry),
+            &GlobalAssociationConfig::default()
+        ))
+        .is_none()
+    );
+    let mut features = project(stationary_three(), &geometry);
+    features.goalposts[1] = features.goalposts[0];
+    assert!(
+        associate_global_visual_features(global_input(
+            input(&features, &geometry),
+            &GlobalAssociationConfig::default()
+        ))
+        .is_none()
+    );
+}
+
+#[test]
+fn rich_frame_has_bounded_search_and_budget_exhaustion_rejects() {
+    let geometry = geometry();
+    let map = LandmarkMap::new(&FieldDimensions::SPL_2025);
+    let features = project(map.landmarks.iter().map(|l| (l.class, l.xy)), &geometry);
+    let mut config = calibrated_parameters().global_localizer;
+    let result =
+        associate_global_visual_features(global_input(input(&features, &geometry), &config))
+            .unwrap();
+    assert_eq!(result.associations.len(), map.landmarks.len());
+    config.max_work = 1;
+    assert!(
+        associate_global_visual_features(global_input(input(&features, &geometry), &config))
+            .is_none()
+    );
+}
+
+#[test]
+fn tracking_keeps_opponent_half_prediction() {
+    let mut geometry = geometry();
+    geometry.estimate = tracking_estimate(0.0001);
+    let features = project(stationary_three(), &geometry);
+    let result = associate_visual_features(
+        input(&features, &geometry),
+        &FieldMarkAssociationParameters::default(),
+    )
+    .unwrap();
+    assert_eq!(result.associations.len(), 3);
+    assert!(result.associations.iter().all(|a| a.field_point.x() > 0.0));
+    geometry.estimate.pose.inner.translation.x = f64::NAN;
+    assert!(
+        associate_visual_features(
+            input(&features, &geometry),
+            &FieldMarkAssociationParameters::default()
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn tracking_covariance_and_age_widen_the_gate_but_not_the_distance_limit() {
+    for robot_x in [1.0, 2.0] {
+        let mut geometry = geometry();
+        geometry.estimate.pose.inner.translation.x = robot_x;
+        let features = project(stationary_three(), &geometry);
+        let mut parameters = calibrated_parameters();
+        // Generate observations from truth before shifting the single prior by 20 pixels.
+        geometry.estimate.pose.inner.translation.x += 20.0 * 0.55 / 500.0;
+        assert!(associate_visual_features(input(&features, &geometry), &parameters).is_none());
+        // Keep stored covariance zero; age-dependent noise alone must explain the offset.
+        let mut older = input(&features, &geometry);
+        older.time = Time::from_nanos(2_000_000_000);
+        assert_eq!(
+            associate_visual_features(older, &parameters)
+                .unwrap()
+                .associations
+                .len(),
+            3,
+            "robot x {robot_x}"
+        );
+        geometry.estimate.covariance = SMatrix::identity() * 0.001;
+        assert_eq!(
+            associate_visual_features(input(&features, &geometry), &parameters)
+                .unwrap()
+                .associations
+                .len(),
+            3,
+            "robot x {robot_x}"
+        );
+        parameters.tracking.max_pixel_distance = 19.0;
+        assert!(associate_visual_features(input(&features, &geometry), &parameters).is_none());
+    }
+}
+
 fn sparse_retained_covariance() -> nalgebra::Matrix6<f64> {
     // Retained diagonal from the real sparse simulator immediately before loss at 7.9 s.
     SMatrix::from_diagonal(&nalgebra::Vector6::new(
