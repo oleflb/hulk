@@ -610,6 +610,13 @@ impl State {
         if !crate::alignment::valid_visual_frame(frame, &self.parameters.visual) {
             return None;
         }
+        self.corrected_by_validated_marks(frame)
+    }
+
+    pub(crate) fn corrected_by_validated_marks(
+        &self,
+        frame: &VisualLocalizationFrame,
+    ) -> Option<Self> {
         let mut trial = self.clone();
         frame
             .associations

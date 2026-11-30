@@ -60,6 +60,35 @@ fn kinematic(t: i64, prev: i64) -> KinematicOdometryDelta {
 }
 
 #[test]
+fn right_jacobian_matches_exponential_perturbations() {
+    for a in [
+        0.,
+        1e-10,
+        0.099999,
+        0.100001,
+        0.499999,
+        0.500001,
+        std::f64::consts::PI - 1e-4,
+    ] {
+        let step = Vector6::new(a, 0., 0., 1.2, -2.3, 0.7);
+        let inverse = lie::exp(&step).inverse();
+        let j = lie::right_jacobian(&step);
+        for i in 0..6 {
+            let mut e = Vector6::zeros();
+            e[i] = 1e-6;
+            let plus = inverse * lie::exp(&(step + e));
+            let minus = inverse * lie::exp(&(step - e));
+            let r = (plus.rotation.scaled_axis() - minus.rotation.scaled_axis()) / 2e-6;
+            let t = (plus.translation.vector - minus.translation.vector) / 2e-6;
+            assert!(
+                (Vector6::from_iterator(r.iter().chain(t.iter()).copied()) - j.column(i)).norm()
+                    < 1e-8
+            );
+        }
+    }
+}
+
+#[test]
 fn held_imu_transition_matches_invariant_perturbations() {
     let mut state = filter(Isometry3::new(
         Vector3::new(1., -2., 0.5),
@@ -320,6 +349,90 @@ fn height_uses_ground_contact_only_on_supported_intervals() {
     assert_eq!(before, state.robot_to_local());
     state.observe_feet(feet, true);
     assert!((state.robot_to_local().inner.translation.z - 0.5).abs() < 0.001);
+}
+
+#[test]
+fn two_exposure_recovery_keeps_local_navigation_biases_and_clones() {
+    use crate::ekf_tracking::{Motion, Tracking};
+    use types::localization::LocalizationState;
+
+    let mut p = crate::test_support::parameters();
+    p.visual_tracking_timeout = std::time::Duration::from_millis(15);
+    let mut tracker = Tracking::new(ms(0), 0);
+    let mut motion = Motion::new(ms(0), rest(), Isometry3::translation(1., 2., 1.), &p);
+    motion.filter.values[GYRO_BIAS] = 0.01;
+    motion.filter.values[ACCEL_BIAS] = 0.1;
+    motion.filter.observe_visual_odometry(
+        camera_sample(0, 0, 1, Isometry3::identity()),
+        Some(CameraGeometry::default()),
+    );
+    tracker.motion = Some(motion);
+    for t in [10, 20, 30, 40] {
+        if t == 30 {
+            tracker.lost(ms(25));
+            let estimate = tracker.motion.as_ref().unwrap().estimate(&tracker.status);
+            assert!(estimate.degraded());
+            assert!(estimate.robot_to_field.is_some());
+        }
+        let mut frame = image();
+        frame.generation = tracker.status.generation;
+        let motion = tracker.motion.as_mut().unwrap();
+        motion.advance(ms(t), Some(rest()), &p).unwrap();
+        motion
+            .filter
+            .observe_kinematic_odometry(kinematic(t, t - 10));
+        let before = motion.filter.clone();
+        tracker.visual(frame, &p);
+        let motion = tracker.motion.as_ref().unwrap();
+        let after = &motion.filter;
+        let estimate = motion.estimate(&tracker.status);
+        assert_eq!(estimate.degraded(), t == 30);
+        assert_eq!(estimate.robot_to_field.is_some(), t != 10);
+        if t == 30 {
+            assert_eq!(estimate.robot_to_field, before.field_estimate());
+        }
+        assert_eq!(
+            before.values.fixed_rows::<ALIGNMENT>(0),
+            after.values.fixed_rows::<ALIGNMENT>(0)
+        );
+        assert_eq!(
+            before.covariance.fixed_view::<ALIGNMENT, ALIGNMENT>(0, 0),
+            after.covariance.fixed_view::<ALIGNMENT, ALIGNMENT>(0, 0)
+        );
+        assert!(after.kinematic_clone().is_some() && after.visual_clone().is_some());
+        assert_eq!(
+            tracker.status.state == LocalizationState::Tracking,
+            t == 20 || t == 40
+        );
+    }
+    assert_eq!(tracker.status.generation, 2);
+
+    tracker
+        .motion
+        .as_mut()
+        .unwrap()
+        .advance(ms(50), Some(rest()), &p)
+        .unwrap();
+    assert_eq!(tracker.deadline(&p), Some(ms(55)));
+    tracker.lost(ms(55));
+    let motion = tracker.motion.as_mut().unwrap();
+    let before = motion.estimate(&tracker.status);
+    motion.filter.observe_kinematic_odometry(kinematic(50, 40));
+    motion.advance(ms(60), Some(rest()), &p).unwrap();
+    let mut delta = kinematic(60, 50);
+    delta.current_to_previous = linear_algebra::Isometry2::new(vector![0.01, 0.], 0.);
+    motion.filter.observe_kinematic_odometry(delta);
+    let after = motion.estimate(&tracker.status);
+    assert!(after.degraded());
+    assert_ne!(
+        before.robot_to_field.unwrap().pose,
+        after.robot_to_field.unwrap().pose
+    );
+
+    let restarted = Motion::new(ms(65), rest(), Isometry3::translation(0., 0., 1.), &p)
+        .estimate(&tracker.status);
+    assert!(restarted.robot_to_field.is_none());
+    assert!(!restarted.degraded());
 }
 
 #[test]
