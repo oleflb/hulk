@@ -9,12 +9,12 @@ use types::visual_localization::VisualLocalizationFrame;
 
 use crate::parameters::VisualParameters;
 
-pub fn valid_visual_rms(rms: Option<f64>, parameters: &VisualParameters) -> bool {
+pub(crate) fn valid_visual_rms(rms: Option<f64>, parameters: &VisualParameters) -> bool {
     rms.is_some_and(|rms| rms <= parameters.max_rms_px)
 }
 
 /// Require non-collinear field geometry, whether acquired together or over time.
-pub fn informative_landmarks(
+pub(crate) fn informative_landmarks(
     associations: &[FieldMarkAssociation],
     parameters: &VisualParameters,
 ) -> bool {
@@ -28,7 +28,7 @@ pub fn informative_landmarks(
         })
 }
 
-pub fn reprojection_rms(
+pub(crate) fn reprojection_rms(
     associations: &[FieldMarkAssociation],
     field_to_camera: &nalgebra::Isometry3<f64>,
     focals: nalgebra::Vector2<f64>,
@@ -51,7 +51,7 @@ pub fn reprojection_rms(
     rms.is_finite().then_some(rms)
 }
 
-pub fn seed_recovery_alignment(
+pub(crate) fn seed_recovery_alignment(
     frame: &mut VisualLocalizationFrame,
     robot_to_local: Rotation3<Robot, Local>,
     heading: impl Into<Option<HeadingConstraint>>,
@@ -96,7 +96,7 @@ pub fn seed_recovery_alignment(
     Some((pose, alignment))
 }
 
-pub fn valid_visual_frame(
+pub(crate) fn valid_visual_frame(
     frame: &types::visual_localization::VisualLocalizationFrame,
     parameters: &VisualParameters,
 ) -> bool {
@@ -134,7 +134,7 @@ pub fn valid_visual_frame(
 
 /// Fit camera height and field alignment from IMU tilt and bearings.
 /// Startup canonicalizes the field half; recovery selects it from trusted heading.
-pub fn seed_alignment(
+pub(crate) fn seed_alignment(
     robot_to_local: Rotation3<Robot, Local>,
     robot_to_camera: Isometry3<Robot, Camera>,
     intrinsic: Intrinsic,
@@ -218,4 +218,151 @@ pub fn seed_alignment(
         .iter()
         .all(|value| value.is_finite())
         .then(|| (pose, alignment.framed_transform()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use linear_algebra::point;
+
+    #[test]
+    fn sparse_tracking_updates_do_not_lower_the_global_initialization_requirement() {
+        use types::visual_localization::VisualAssociationSource;
+        let mut frame = VisualLocalizationFrame {
+            epoch: 0,
+            generation: 0,
+            source: VisualAssociationSource::Tracking,
+            robot_to_camera: Isometry3::identity(),
+            camera_intrinsic: Intrinsic::default(),
+            associations: vec![FieldMarkAssociation {
+                detection: point![10.0, 20.0],
+                field_point: point![1.0, 0.0, 0.0],
+            }],
+        };
+        let parameters = VisualParameters::default();
+        let informative = |frame: &VisualLocalizationFrame| {
+            informative_landmarks(&frame.associations, &parameters)
+        };
+        assert!(valid_visual_frame(&frame, &parameters));
+        assert!(!informative(&frame));
+        frame.associations.extend([
+            FieldMarkAssociation {
+                detection: point![30.0, 20.0],
+                field_point: point![2.0, 0.0, 0.0],
+            },
+            FieldMarkAssociation {
+                detection: point![50.0, 20.0],
+                field_point: point![3.0, 0.0, 0.0],
+            },
+        ]);
+        assert!(!informative(&frame));
+        frame.associations[2].field_point = point![3.0, 1.0, 0.0];
+        assert!(informative(&frame));
+        frame.associations.truncate(1);
+        frame.source = VisualAssociationSource::Global;
+        assert!(!valid_visual_frame(&frame, &parameters));
+        frame.source = VisualAssociationSource::Tracking;
+        frame.associations.clear();
+        assert!(!valid_visual_frame(&frame, &parameters));
+    }
+
+    #[test]
+    fn recorded_ground_fit_is_refined_before_recovery_pixel_validation() {
+        let frame: serde_json::Value = serde_json::from_str(include_str!(
+            "../../field_mark_association/src/global_association/recorded_frame.json"
+        ))
+        .unwrap();
+        let mut associations = frame["detections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| FieldMarkAssociation {
+                detection: serde_json::from_value(d["pixel"].clone()).unwrap(),
+                field_point: point![
+                    d["field"][0].as_f64().unwrap() as f32,
+                    d["field"][1].as_f64().unwrap() as f32,
+                    0.0
+                ],
+            })
+            .collect::<Vec<_>>();
+        let camera: Isometry3<Robot, Camera> =
+            serde_json::from_value(frame["robot_to_camera"].clone()).unwrap();
+        let intrinsic: Intrinsic = serde_json::from_value(frame["intrinsics"].clone()).unwrap();
+        let parameters = VisualParameters::default();
+        let (pose, alignment) = seed_alignment(
+            Rotation3::from_euler_angles(
+                frame["roll"].as_f64().unwrap() as f32,
+                frame["pitch"].as_f64().unwrap() as f32,
+                0.0,
+            ),
+            camera,
+            intrinsic,
+            &mut associations,
+            false,
+            &parameters,
+        )
+        .unwrap();
+        let transform = (camera * pose.inverse() * alignment.to_3d().inverse())
+            .inner
+            .cast::<f64>();
+        let rms = reprojection_rms(
+            &associations,
+            &transform,
+            intrinsic.focals.cast(),
+            intrinsic.optical_center.inner.cast(),
+            &parameters,
+        )
+        .unwrap();
+        assert!((rms - 4.146).abs() < 0.01, "pixel RMS {rms}");
+        assert!((pose.translation().z() - 0.448).abs() < 0.01);
+    }
+
+    #[test]
+    fn visual_gates_change_admission_and_pixel_validation() {
+        let mut parameters = VisualParameters::default();
+        let frame = VisualLocalizationFrame {
+            epoch: 0,
+            generation: 0,
+            source: types::visual_localization::VisualAssociationSource::Global,
+            robot_to_camera: Isometry3::identity(),
+            camera_intrinsic: Intrinsic::default(),
+            associations: vec![
+                FieldMarkAssociation {
+                    field_point: point![0.0, 0.0, 2.0],
+                    detection: point![0.0, 0.0],
+                },
+                FieldMarkAssociation {
+                    field_point: point![4.0, 0.0, 2.0],
+                    detection: point![2.0, 0.0],
+                },
+                FieldMarkAssociation {
+                    field_point: point![0.0, 4.0, 2.0],
+                    detection: point![0.0, 2.0],
+                },
+            ],
+        };
+        assert!(valid_visual_frame(&frame, &parameters));
+        parameters.min_associations = 4;
+        assert!(!valid_visual_frame(&frame, &parameters));
+        parameters.min_associations = 3;
+        parameters.min_detection_separation_px = 2.1;
+        assert!(!valid_visual_frame(&frame, &parameters));
+        parameters.min_detection_separation_px = 1.0;
+        parameters.min_landmark_separation_m = 4.1;
+        assert!(!valid_visual_frame(&frame, &parameters));
+        let rms = |parameters: &VisualParameters| {
+            reprojection_rms(
+                &frame.associations,
+                &nalgebra::Isometry3::identity(),
+                nalgebra::Vector2::repeat(1.0),
+                nalgebra::Point2::new(1.0, 0.0),
+                parameters,
+            )
+        };
+        assert!(valid_visual_rms(rms(&parameters), &parameters));
+        parameters.max_rms_px = 0.5;
+        assert!(!valid_visual_rms(rms(&parameters), &parameters));
+        parameters.min_reprojection_depth = 2.1;
+        assert!(rms(&parameters).is_none());
+    }
 }
