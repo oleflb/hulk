@@ -1,6 +1,73 @@
 {
-  visual_feature_noise_variance: 10000.0,
-  pose_hint_visual_feature_noise_variance: 100000.0,
-  pose_hint_visual_huber_threshold: 2.0,
-  field_containment_sigma: 1.0,
+  // Timing, model, input capacities, calibration and noise settings require restart.
+  // Diagnostic cadence, visual/recovery/heading/tilt gates and tracking timeouts are live.
+  // Rejected updates retain the previous parameter revision and running estimator.
+  timing: {
+    // EKF watermark margin for late source-time announcements (not a vision deadline).
+    announcement_lag: { secs: 0, nanos: 40000000 },
+    max_imu_gap: { secs: 0, nanos: 20000000 },
+    max_camera_gap: { secs: 0, nanos: 20000000 },
+    startup_kinematics_freshness: { secs: 0, nanos: 100000000 },
+  },
+  model: {
+    foot_sigma: 0.01, // m
+    visual_odometry_sigma: 0.1, // m/rad
+    gravity: 9.81, // m/s²
+    alignment_translation_random_walk: 0.1, // m/√s
+    alignment_yaw_random_walk: 0.05, // rad/√s
+  },
+  diagnostic_interval: { secs: 0, nanos: 25000000 },
+  visual: {
+    min_associations: 3, // Global initialization; tracking can fuse a single unambiguous feature.
+    max_associations: 32,
+    min_reprojection_depth: 0.01, // m
+    min_detection_separation_px: 1.0,
+    min_landmark_separation_m: 0.0001,
+    max_rms_px: 10.0,
+    min_downward_ray: 0.000001, // rotated pinhole-bearing downward component
+  },
+  inputs: {
+    // Capacities in messages, all positive.
+    imu_queue: 500,
+    camera_cache: 1500,
+    field_cache: 1,
+  },
+  // Our odometry/kinematic_delta assumes a stationary support foot.
+  // Existing estimator defaults, not hardware-calibrated; validate slip/noise on recordings.
+  kinematic_odometry_noise: {
+    position_sigma: [0.005, 0.005], // forward/lateral displacement floor per delta, m
+    translation_variance_per_second: [0.001, 0.001], // forward/lateral variance growth, m²/s
+  },
+  imu: {
+    gyroscope_noise_density: 0.00447213595499958,
+    integration_noise_density: 0.0001,
+    tilt_sigma: 0.02,
+    // Tilt information scales with elapsed time over reference_duration.
+    reference_duration: { secs: 0, nanos: 100000000 },
+  },
+  // Robot-frame bias random walks, per sqrt(second).
+  imu_bias: {
+    accelerometer_initial_sigma: 1.0,
+    gyroscope_initial_sigma: 0.02,
+    accelerometer_random_walk: 0.002,
+    gyroscope_random_walk: 0.0002,
+  },
+  accelerometer: {
+    bias: [0.0, 0.0, 0.0],
+    scale: [1.0, 1.0, 1.0],
+    // K1 simulation model value; verify the physical mounting offset/calibration on hardware.
+    position: [0.0, 0.0, 0.0],
+    noise_density: 0.3,
+  },
+  initial_height_sigma: 1.0,
+  initial_velocity_sigma: 5.0,
+  recovery_height_gate: 9.0,
+  max_tilt_error: 0.3490658503988659,
+  accelerometer_process_noise_variance: 10.0,
+  visual_feature_noise_variance: 25.0,
+  // Radians: reject abrupt visual heading corrections; allow slow IMU drift during tracking.
+  max_heading_error: 0.3490658503988659, // 20 degrees
+  max_heading_reference_drift_per_second: 0.008726646259971648, // 0.5 degrees/s
+  tracking_timeout: { secs: 2, nanos: 0 },
+  visual_tracking_timeout: { secs: 2, nanos: 0 },
 }
