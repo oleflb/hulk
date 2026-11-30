@@ -2,6 +2,10 @@ use std::{future::Future, num::NonZeroUsize, pin::Pin, sync::Arc, time::Duration
 
 use booster::ImuState;
 use color_eyre::{Result, eyre::eyre};
+use field_mark_association::{
+    AssociationInput, FieldMarkAssociationParameters, associate_visual_features,
+    find_detected_visual_features,
+};
 use kinematics::robot_kinematics::RobotKinematics;
 use ros_z::{
     context::Context,
@@ -14,11 +18,13 @@ use ros_z_streams::{CreateFutureMapBuilder, FutureMap, FutureQueueSubscriber, Fu
 use tokio::{sync::mpsc, task::JoinSet};
 use types::{
     camera_geometry::{CameraGeometry, camera_geometry_at},
+    field_dimensions::FieldDimensions,
     localization::{LocalizationEstimate, LocalizationStatus},
     object_detection::{Object, RobocupObjectLabel},
     odometry::{KINEMATIC_ODOMETRY_TOPIC, KinematicOdometryDelta},
     primary_state::PrimaryState,
     time_wrapper::TimeWrapper,
+    visual_localization::{AssociationGeometry, GlobalLocalizationDebug, VisualLocalizationFrame},
     visual_odometry::VisualOdometer,
 };
 
@@ -104,6 +110,21 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
     startup.validate().map_err(|error| eyre!(error))?;
     let baseline = startup.clone();
     settings.add_validation_hook(move |candidate| baseline.validate_update(candidate))?;
+    // Association runs directly on finalized detections, at the EKF's exposure-time state.
+    let association = ctx.create_node("field_mark_association").build().await?;
+    let association_settings = association
+        .bind_parameter_as::<FieldMarkAssociationParameters>("field_mark_association")?;
+    association_settings.add_validation_hook(FieldMarkAssociationParameters::validate)?;
+    let visual = association
+        .publisher::<TimeWrapper<VisualLocalizationFrame>>(
+            "field_mark_association/visual_localization",
+        )
+        .build()
+        .await?;
+    let debug = association
+        .publisher::<Option<GlobalLocalizationDebug>>("debug/global_localization")
+        .build()
+        .await?;
     let cameras = node
         .subscriber::<TimeWrapper<CameraGeometry>>("camera_geometry")
         .cache(startup.inputs.camera_cache)
@@ -115,6 +136,12 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
         history: QosHistory::KeepLast(NonZeroUsize::MIN),
         ..Default::default()
     };
+    let field = node
+        .subscriber::<FieldDimensions>("field_dimensions")
+        .qos(latched)
+        .cache(startup.inputs.field_cache)
+        .build()
+        .await?;
     let primary = node
         .subscriber::<PrimaryState>("primary_state")
         .qos(latched)
@@ -174,7 +201,7 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
             item = batches.recv() => Some(item.ok_or_else(||eyre!("input collector stopped"))?),
         };
         let mut estimate = None;
-        for (time, (imu, _objects, legs, vo, feet)) in batch.into_iter().flatten() {
+        for (time, (imu, objects, legs, vo, feet)) in batch.into_iter().flatten() {
             let now = node.clock().now();
             if time < epoch_start || time > now {
                 continue;
@@ -250,12 +277,55 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
             if let Some(legs) = legs {
                 motion.filter.observe_kinematic_odometry(legs);
             }
-            let camera = vo
-                .is_some()
+            let camera = (objects.is_some() || vo.is_some())
                 .then(|| camera_geometry_at(&cameras, time, p.timing.max_camera_gap))
                 .flatten();
             if let Some(vo) = vo {
                 motion.filter.observe_visual_odometry(vo, camera);
+            }
+            if let (Some(objects), Some(camera)) = (objects, camera)
+                && let Some(field) = field.get_latest()
+                && now.abs_diff(time) <= association_settings.snapshot().typed().max_pose_hint_age
+            {
+                let parameters = association_settings.snapshot();
+                let features = find_detected_visual_features(&objects);
+                let geometry = AssociationGeometry::from_estimate(
+                    &motion.estimate(&tracker.status),
+                    &tracker.status,
+                );
+                let input = AssociationInput {
+                    status: &tracker.status,
+                    attitude: Some(linear_algebra::Orientation3::wrap(
+                        motion.attitude().inner.cast(),
+                    )),
+                    tracking: geometry.as_ref(),
+                    visual_features: &features,
+                    robot_to_camera: camera.robot_to_camera,
+                    camera_intrinsic: camera.intrinsics,
+                    field_dimensions: &field,
+                    time,
+                };
+                let result = tokio::task::block_in_place(|| {
+                    associate_visual_features(input, parameters.typed())
+                });
+                let mut debug_value = None;
+                if let Some(result) = result {
+                    debug_value = result.debug;
+                    let frame = VisualLocalizationFrame {
+                        epoch: tracker.status.epoch,
+                        generation: tracker.status.generation,
+                        source: result.source,
+                        robot_to_camera: camera.robot_to_camera,
+                        camera_intrinsic: camera.intrinsics,
+                        associations: result.associations,
+                    };
+                    let message = TimeWrapper { time, inner: frame };
+                    visual.publish(association.clock().now(), &message).await?;
+                    tracker.visual(message.inner, p);
+                }
+                debug
+                    .publish(association.clock().now(), &debug_value)
+                    .await?;
             }
             if tracker
                 .motion
