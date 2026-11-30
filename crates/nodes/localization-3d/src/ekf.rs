@@ -30,6 +30,7 @@ const CHI_SQUARED_6D_99: f64 = 16.81;
 
 struct Innovation<const M: usize> {
     cross: SMatrix<f64, DIM, M>,
+    covariance: SMatrix<f64, M, M>,
     factor: nalgebra::Cholesky<f64, nalgebra::Const<M>>,
 }
 
@@ -201,7 +202,56 @@ impl State {
         {
             return None;
         }
-        Some(Innovation { cross, factor })
+        Some(Innovation {
+            cross,
+            covariance,
+            factor,
+        })
+    }
+
+    fn correct_alignment(
+        &mut self,
+        h: SMatrix<f64, 2, DIM>,
+        residual: Vector2<f64>,
+        planar: SMatrix<f64, 3, DIM>,
+    ) -> bool {
+        let noise = Matrix2::identity() * self.parameters.visual_feature_noise_variance;
+        let Some(Innovation {
+            cross,
+            covariance,
+            factor,
+        }) = self.gated_innovation(h, residual, noise, CHI_SQUARED_2D_99)
+        else {
+            return false;
+        };
+        let gain = factor.solve(&(planar * cross).transpose()).transpose();
+        let step = gain * residual;
+        if !step.iter().all(|x| x.is_finite()) {
+            return false;
+        }
+        let reduction = gain * cross.transpose();
+        // Joseph update with nonzero gain only in alignment rows. The local
+        // marginal is unchanged, but its correlations with alignment are not.
+        let alignment_reduction = reduction.fixed_columns::<3>(ALIGNMENT);
+        let variance = self.covariance.fixed_view::<3, 3>(ALIGNMENT, ALIGNMENT)
+            - alignment_reduction
+            - alignment_reduction.transpose()
+            + gain * covariance * gain.transpose();
+        self.covariance
+            .fixed_rows_mut::<3>(ALIGNMENT)
+            .add_assign(-reduction);
+        let updated = self
+            .covariance
+            .fixed_view::<3, ALIGNMENT>(ALIGNMENT, 0)
+            .transpose();
+        self.covariance
+            .fixed_view_mut::<ALIGNMENT, 3>(0, ALIGNMENT)
+            .copy_from(&updated);
+        self.covariance
+            .fixed_view_mut::<3, 3>(ALIGNMENT, ALIGNMENT)
+            .copy_from(&variance.symmetric_part());
+        self.inject_alignment(step);
+        true
     }
 
     fn correct<const M: usize>(
@@ -535,6 +585,43 @@ impl State {
             return self.finite();
         }
         false
+    }
+
+    fn observe_mark(
+        &mut self,
+        frame: &VisualLocalizationFrame,
+        mark: &FieldMarkAssociation,
+    ) -> bool {
+        let Some((pose, map)) = self.field_pose_map() else {
+            return false;
+        };
+        let Some((j, residual)) = self.mark_model(&pose, frame, mark) else {
+            return false;
+        };
+        let Some(planar) = Self::planar_correction_map(&pose, &map) else {
+            return false;
+        };
+        self.correct_alignment(j * map, residual, planar)
+    }
+
+    /// Attempt all correspondences on a copy; callers can apply lifecycle gates
+    /// before committing. A rejected mark cannot partially update an exposure.
+    pub fn corrected_by_marks(&self, frame: &VisualLocalizationFrame) -> Option<Self> {
+        if !crate::alignment::valid_visual_frame(frame, &self.parameters.visual) {
+            return None;
+        }
+        let mut trial = self.clone();
+        frame
+            .associations
+            .iter()
+            .all(|mark| trial.observe_mark(frame, mark))
+            .then_some(trial)
+    }
+
+    pub const DIMENSION: usize = DIM;
+
+    pub fn set_visual_parameters(&mut self, visual: &crate::parameters::VisualParameters) {
+        self.parameters.visual.clone_from(visual);
     }
 
     pub fn finite(&self) -> bool {

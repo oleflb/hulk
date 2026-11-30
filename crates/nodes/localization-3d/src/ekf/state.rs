@@ -102,45 +102,45 @@ impl State {
     }
 
     /// Current Robot → Local orientation and position (metres); valid before field acquisition.
-    pub fn robot_to_local(&self) -> Isometry3<Robot, Local, f64> {
+    pub(crate) fn robot_to_local(&self) -> Isometry3<Robot, Local, f64> {
         Isometry3::wrap(self.pose(ROTATION, POSITION))
     }
 
     /// Source timestamp shared by the live pose, velocity, biases and covariance.
-    pub fn time(&self) -> Time {
+    pub(crate) fn time(&self) -> Time {
         self.time
     }
 
     /// Robot-origin velocity in Local axes, m/s.
-    pub fn velocity(&self) -> Vector3<Local, f64> {
+    pub(crate) fn velocity(&self) -> Vector3<Local, f64> {
         Vector3::wrap(self.triplet(VELOCITY))
     }
 
     /// Additive gyro offset in Robot axes, rad/s, subtracted before integration.
-    pub fn gyroscope_bias(&self) -> Vector3<Robot, f64> {
+    pub(crate) fn gyroscope_bias(&self) -> Vector3<Robot, f64> {
         Vector3::wrap(self.triplet(GYRO_BIAS))
     }
 
     /// Residual specific-force offset in Robot axes, m/s², after fixed calibration.
-    pub fn accelerometer_bias(&self) -> Vector3<Robot, f64> {
+    pub(crate) fn accelerometer_bias(&self) -> Vector3<Robot, f64> {
         Vector3::wrap(self.triplet(ACCEL_BIAS))
     }
 
     /// Robot → Local pose (metres) at the last kinematic odometry endpoint.
-    pub fn kinematic_clone(&self) -> Option<Isometry3<Robot, Local, f64>> {
+    pub(crate) fn kinematic_clone(&self) -> Option<Isometry3<Robot, Local, f64>> {
         self.leg_time
             .map(|_| Isometry3::wrap(self.pose(LEG, LEG + 3)))
     }
 
     /// Robot → Local pose (metres) at the last valid camera odometry endpoint.
-    pub fn visual_clone(&self) -> Option<Isometry3<Robot, Local, f64>> {
+    pub(crate) fn visual_clone(&self) -> Option<Isometry3<Robot, Local, f64>> {
         self.camera_endpoint
             .as_ref()
             .map(|_| Isometry3::wrap(self.pose(CAMERA, CAMERA + 3)))
     }
 
     /// Local → Field planar yaw (radians) and translation (metres), if initialized.
-    pub fn local_to_field(&self) -> Option<Isometry2<Local, Field, f64>> {
+    pub(crate) fn local_to_field(&self) -> Option<Isometry2<Local, Field, f64>> {
         self.aligned.then(|| {
             Isometry2::wrap(nalgebra::Isometry2::new(
                 self.values.fixed_rows::<2>(ALIGNMENT + 1).into_owned(),
@@ -167,7 +167,6 @@ impl State {
     }
 
     /// Left alignment increment giving the same robot field heading and xy change as a state error.
-    #[cfg(test)]
     pub(super) fn planar_correction_map(
         pose: &Pose<f64>,
         map: &SMatrix<f64, 6, DIM>,
@@ -205,7 +204,7 @@ impl State {
         })
     }
 
-    pub fn local_estimate(&self) -> PoseEstimate<Robot, Local> {
+    pub(crate) fn local_estimate(&self) -> PoseEstimate<Robot, Local> {
         let pose = self.robot_to_local();
         let map = lie::adjoint(&pose.inner.inverse()) * Self::local_pose_map();
         PoseEstimate {
