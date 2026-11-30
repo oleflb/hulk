@@ -398,6 +398,177 @@ fn three_stationary_features_certify_without_history_or_pose() {
     );
 }
 
+#[test]
+fn lifecycle_dispatch_uses_exposure_attitude_and_matches_generations() {
+    use types::localization::{FieldHeadingReference, LocalizationState, LocalizationStatus};
+    let geometry = geometry();
+    let features = project(stationary_three(), &geometry);
+    let parameters = FieldMarkAssociationParameters::default();
+    let mut wrong = geometry.clone();
+    wrong.estimate = tracking_estimate(0.01);
+    wrong.estimate.pose.inner.rotation = UnitQuaternion::from_euler_angles(0.8, 0.7, 1.2);
+    let mut status = LocalizationStatus {
+        time: Time::from_nanos(0),
+        epoch: 0,
+        generation: 0,
+        state: LocalizationState::Startup,
+        heading: None,
+    };
+    let call = |status: &LocalizationStatus, tracking| {
+        crate::associate_visual_features(
+            crate::AssociationInput {
+                status,
+                attitude: Some(linear_algebra::Orientation3::from_euler_angles(
+                    0.0, 0.0, 1.3,
+                )),
+                tracking,
+                visual_features: &features,
+                robot_to_camera: robot_to_camera(),
+                camera_intrinsic: intrinsic(),
+                field_dimensions: &FieldDimensions::SPL_2025,
+                time: Time::from_nanos(1_000_000_000),
+            },
+            &parameters,
+        )
+    };
+    // Startup must ignore an optimizer tilt that disagrees with the source IMU.
+    assert_eq!(call(&status, Some(&wrong)).unwrap().associations.len(), 3);
+    status.state = LocalizationState::LostTrack;
+    assert!(call(&status, None).is_some());
+    status.heading = Some(FieldHeadingReference {
+        time: status.time,
+        imu_to_field: linear_algebra::Rotation2::new(-1.3),
+        max_error: 0.3,
+    });
+    let recovery = call(&status, None).unwrap();
+    assert_eq!(
+        recovery.source,
+        types::visual_localization::VisualAssociationSource::Global
+    );
+    assert_eq!(recovery.associations.len(), 3);
+    assert!(
+        recovery
+            .associations
+            .iter()
+            .all(|a| a.field_point.x() > 0.0)
+    );
+    status.state = LocalizationState::Tracking;
+    status.generation = 1;
+    let fallback = call(&status, Some(&wrong)).unwrap();
+    assert_eq!(
+        fallback.source,
+        types::visual_localization::VisualAssociationSource::Global
+    );
+    assert_eq!(fallback.associations.len(), 3);
+    // Matching generations enter tracking, whose wrong tilt must still fall back identically.
+    status.generation = 0;
+    let fallback = call(&status, Some(&wrong)).unwrap();
+    assert_eq!(fallback.source, recovery.source);
+    assert_eq!(key(&fallback), key(&recovery));
+    assert_eq!(
+        fallback.debug.as_ref().unwrap().pairwise_distance_rms,
+        recovery.debug.as_ref().unwrap().pairwise_distance_rms
+    );
+    status.heading = None;
+    assert!(call(&status, Some(&wrong)).is_some());
+}
+
+#[test]
+fn heading_preserves_orientation_and_budget_exhaustion_still_rejects() {
+    let geometry = geometry();
+    let features = project(stationary_three(), &geometry);
+    let config = GlobalAssociationConfig::default();
+    let mut input = global_input(input(&features, &geometry), &config);
+    let heading = crate::HeadingConstraint {
+        expected: linear_algebra::Orientation2::identity(),
+        max_error: 0.3,
+    };
+    input.heading = Some(heading);
+    let result = associate_global_visual_features(input).unwrap();
+    assert_eq!(result.associations.len(), 3);
+    assert!(result.associations.iter().all(|a| a.field_point.x() > 0.0));
+    let exhausted = GlobalAssociationConfig {
+        max_work: 1,
+        ..config
+    };
+    assert!(
+        associate_global_visual_features(GlobalAssociationInput {
+            parameters: &exhausted,
+            ..input
+        })
+        .is_none()
+    );
+    for limit in [f64::NAN, 0.0, std::f64::consts::FRAC_PI_2] {
+        input.heading = Some(crate::HeadingConstraint {
+            max_error: limit,
+            ..heading
+        });
+        assert!(associate_global_visual_features(input).is_none());
+    }
+}
+
+#[test]
+fn canonical_landmarks_do_not_select_the_robot_half() {
+    for robot_x in [-2.0, 2.0] {
+        let mut geometry = geometry();
+        geometry.estimate.pose.inner.translation.vector.x = robot_x;
+        let features = project(stationary_three(), &geometry);
+        let config = calibrated_parameters().global_localizer;
+        let result =
+            associate_global_visual_features(global_input(input(&features, &geometry), &config))
+                .unwrap();
+        assert_eq!(result.associations.len(), 3, "robot x {robot_x}");
+        assert!(result.associations.iter().all(|a| a.field_point.x() < 0.0));
+        // These correspondences imply a half-turn, so the canonical robot is at -robot_x.
+        // In particular, a robot really at -2 yields a representative at +2, not own-half.
+        for (association, (_, expected)) in result.associations.iter().zip(stationary_three()) {
+            assert!(
+                (association.field_point.xy().coords().inner + expected.coords().inner).norm()
+                    < 1.0e-5
+            );
+        }
+    }
+}
+
+#[test]
+fn halfturn_equivalence_survives_center_landmarks_and_detection_reordering() {
+    let geometry = geometry();
+    let field = FieldDimensions::SPL_2025;
+    let config = calibrated_parameters().global_localizer;
+    // Swapping the two penalties and the circle crossing is exactly a field half-turn.
+    for center in [None, Some((RobocupObjectLabel::XSpot, field.center()))] {
+        let mut features = project(
+            center.into_iter().chain([
+                (
+                    RobocupObjectLabel::PenaltySpot,
+                    field.penalty_spot(Half::Own),
+                ),
+                (
+                    RobocupObjectLabel::PenaltySpot,
+                    field.penalty_spot(Half::Opponent),
+                ),
+                (RobocupObjectLabel::XSpot, field.x_crossing(Side::Left)),
+            ]),
+            &geometry,
+        );
+        let first =
+            associate_global_visual_features(global_input(input(&features, &geometry), &config))
+                .unwrap();
+        assert_eq!(first.associations.len(), 3 + usize::from(center.is_some()));
+        if center.is_none() {
+            continue;
+        }
+        features.x_spots.reverse();
+        let second =
+            associate_global_visual_features(global_input(input(&features, &geometry), &config))
+                .unwrap();
+        let expected = key(&first);
+        let actual = key(&second);
+        assert_eq!(actual.len(), expected.len());
+        assert!(actual.iter().all(|pair| expected.contains(pair)));
+    }
+}
+
 fn sparse_retained_covariance() -> nalgebra::Matrix6<f64> {
     // Retained diagonal from the real sparse simulator immediately before loss at 7.9 s.
     SMatrix::from_diagonal(&nalgebra::Vector6::new(
