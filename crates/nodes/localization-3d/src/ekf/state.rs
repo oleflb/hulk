@@ -3,7 +3,7 @@ use linear_algebra::{Isometry3, Vector3};
 use nalgebra::Vector6;
 use nalgebra::{Isometry3 as Pose, SMatrix, SVector, Translation3, UnitQuaternion};
 use ros_z::time::Time;
-use types::localization::PoseEstimate;
+use types::{camera_geometry::CameraGeometry, localization::PoseEstimate};
 
 use super::lie;
 use crate::Localization3dParameters;
@@ -14,6 +14,7 @@ pub(super) const POSITION: usize = 6;
 pub(super) const GYRO_BIAS: usize = 9;
 pub(super) const ACCEL_BIAS: usize = 12;
 pub(super) const LEG: usize = 15;
+pub(super) const CAMERA: usize = 21;
 pub(super) const DIM: usize = 30;
 pub(super) type Covariance = SMatrix<f64, DIM, DIM>;
 
@@ -32,6 +33,11 @@ pub struct State {
     pub(super) time: Time,
     /// Starting time for the next leg delta, absent until the first endpoint.
     pub(super) leg_time: Option<Time>,
+    /// Exposure time and geometry of the last camera clone; absent across a camera gap.
+    pub(super) camera_endpoint: Option<(Time, CameraGeometry)>,
+    /// Latest visual odometer epoch, retained even when no camera pose was available.
+    pub(super) camera_epoch: u64,
+
     pub(super) parameters: Localization3dParameters,
 }
 
@@ -46,6 +52,8 @@ impl State {
             covariance: Covariance::zeros(),
             time,
             leg_time: None,
+            camera_endpoint: None,
+            camera_epoch: 0,
             parameters: p.clone(),
         };
         state.write_pose(ROTATION, POSITION, pose.inner);
@@ -121,7 +129,14 @@ impl State {
             .map(|_| Isometry3::wrap(self.pose(LEG, LEG + 3)))
     }
 
-    fn local_pose_map() -> SMatrix<f64, 6, DIM> {
+    /// Robot → Local pose (metres) at the last valid camera odometry endpoint.
+    pub(crate) fn visual_clone(&self) -> Option<Isometry3<Robot, Local, f64>> {
+        self.camera_endpoint
+            .as_ref()
+            .map(|_| Isometry3::wrap(self.pose(CAMERA, CAMERA + 3)))
+    }
+
+    pub(super) fn local_pose_map() -> SMatrix<f64, 6, DIM> {
         let mut map = SMatrix::<f64, 6, DIM>::zeros();
         map.fixed_view_mut::<3, 3>(0, ROTATION).fill_with_identity();
         map.fixed_view_mut::<3, 3>(3, POSITION).fill_with_identity();
@@ -176,8 +191,7 @@ impl State {
         for i in GYRO_BIAS..LEG {
             self.values[i] += delta[i];
         }
-        {
-            let offset = LEG;
+        for offset in [LEG, CAMERA] {
             let step = delta.fixed_rows::<6>(offset).into_owned();
             if step.norm_squared() != 0.0 {
                 self.write_pose(

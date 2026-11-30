@@ -1,10 +1,14 @@
 use booster::ImuState;
 use color_eyre::{Result, eyre::ensure};
 use nalgebra::{
-    Isometry3, Matrix2, Matrix3, Rotation2, SMatrix, SVector, UnitQuaternion, Vector2, Vector3,
+    Isometry3, Matrix2, Matrix3, Matrix6, Rotation2, SMatrix, SVector, UnitQuaternion, Vector2,
+    Vector3, Vector6,
 };
 use ros_z::time::Time;
-use types::odometry::KinematicOdometryDelta;
+use types::{
+    camera_geometry::CameraGeometry, odometry::KinematicOdometryDelta,
+    visual_odometry::VisualOdometer,
+};
 
 pub mod lie;
 mod state;
@@ -18,6 +22,7 @@ use state::*;
 const CHI_SQUARED_1D_999: f64 = 10.83;
 const CHI_SQUARED_2D_99: f64 = 9.21;
 const CHI_SQUARED_3D_999: f64 = 16.3;
+const CHI_SQUARED_6D_99: f64 = 16.81;
 
 struct Innovation<const M: usize> {
     cross: SMatrix<f64, DIM, M>,
@@ -312,5 +317,69 @@ impl State {
         }
         self.clone_pose(LEG);
         self.leg_time = Some(self.time);
+    }
+
+    fn camera_model(
+        &self,
+        measured: Isometry3<f64>,
+    ) -> Option<(SMatrix<f64, 6, DIM>, Vector6<f64>)> {
+        let previous = self.visual_clone()?;
+        let inverse = self.robot_to_local().inner.inverse();
+        let error = inverse * previous.inner * measured;
+        let angle = error.rotation.scaled_axis();
+        if std::f64::consts::PI - angle.norm() < 1e-8 {
+            return None;
+        }
+        let mut j = Matrix6::identity();
+        j.fixed_view_mut::<3, 3>(0, 0)
+            .copy_from(&lie::rotation_right_jacobian_inverse(-angle));
+        j.fixed_view_mut::<3, 3>(3, 0)
+            .copy_from(&-error.translation.vector.cross_matrix());
+        let j = j * lie::adjoint(&inverse);
+        let mut h = j * Self::local_pose_map();
+        h.fixed_view_mut::<6, 6>(0, CAMERA).copy_from(&-j);
+        let residual =
+            Vector6::from_iterator(angle.iter().chain(error.translation.vector.iter()).copied());
+        Some((h, residual))
+    }
+
+    fn observe_camera_delta(&mut self, measured: Isometry3<f64>, noise: Matrix6<f64>) {
+        if let Some((h, residual)) = self.camera_model(measured) {
+            self.correct(h, residual, noise, CHI_SQUARED_6D_99);
+        }
+    }
+
+    pub fn observe_visual_odometry(
+        &mut self,
+        sample: VisualOdometer,
+        camera: Option<CameraGeometry>,
+    ) {
+        if sample.time != self.time || self.camera_epoch > sample.epoch {
+            return;
+        }
+        if let (Some((previous_time, old)), Some(new), Some(delta)) =
+            (&self.camera_endpoint, &camera, sample.delta)
+            && *previous_time == delta.previous_time
+            && self.camera_epoch == sample.epoch
+            && *previous_time < self.time
+        {
+            let measured = old.robot_to_camera.inner.cast::<f64>().inverse()
+                * delta
+                    .current_left_camera_to_previous_left_camera
+                    .cast::<f64>()
+                * new.robot_to_camera.inner.cast::<f64>();
+            self.observe_camera_delta(
+                measured,
+                Matrix6::identity() * self.parameters.model.visual_odometry_sigma.powi(2),
+            );
+        }
+        if camera.is_some() {
+            self.clone_pose(CAMERA)
+        } else {
+            self.covariance.fixed_rows_mut::<6>(CAMERA).fill(0.);
+            self.covariance.fixed_columns_mut::<6>(CAMERA).fill(0.);
+        }
+        self.camera_endpoint = camera.map(|c| (self.time, c));
+        self.camera_epoch = sample.epoch;
     }
 }
