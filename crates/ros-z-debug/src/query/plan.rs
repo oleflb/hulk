@@ -93,6 +93,8 @@ pub enum Selection {
     Bracket { max_gap: Duration },
     /// All records in the inclusive interval `[at - before, at + after]`.
     Window { before: Duration, after: Duration },
+    /// Latest eligible record within the inclusive lookback interval.
+    LatestWithin { age: Duration },
 }
 
 impl Selection {
@@ -197,6 +199,20 @@ impl Source {
 
     pub fn exact(&self, at: Expr<Option<Time>>) -> Expr<Option<Sample>> {
         Expr::new(self.select(Selection::Exact, at).into_expr().node)
+    }
+
+    pub fn latest_within(
+        &self,
+        at: Expr<Option<Time>>,
+        age: Duration,
+        required: &[InputSpec],
+    ) -> Expr<Option<Sample>> {
+        Expr::new(
+            self.select(Selection::LatestWithin { age }, at)
+                .requiring(required.iter().cloned())
+                .into_expr()
+                .node,
+        )
     }
 }
 
@@ -797,6 +813,16 @@ fn selection_range(index: &dyn TimeIndex, cursor: Time, selection: &Selection) -
     };
     match selection {
         Selection::AtOrBefore { .. } | Selection::After { .. } => constrain(&Some),
+        Selection::LatestWithin { age } => {
+            return selection_range(
+                index,
+                cursor,
+                &Selection::Window {
+                    before: *age,
+                    after: Duration::ZERO,
+                },
+            );
+        }
         Selection::Window { before, after } => {
             constrain(&|time| Some(time.saturating_sub(*after)));
             constrain(&|time| {
@@ -1074,6 +1100,12 @@ fn select_indices(
     }
     let (start, end, reverse, count) = match selection {
         Selection::AtOrBefore { count } => (0, upper, true, count.get()),
+        Selection::LatestWithin { age } => (
+            index.partition_point(&|time| time < at.saturating_sub(*age)),
+            upper,
+            true,
+            1,
+        ),
         Selection::After { count } => (upper, index.len(), false, count.get()),
         Selection::Window { before, after } => (
             index.partition_point(&|t| t < at.saturating_sub(*before)),
@@ -1160,7 +1192,7 @@ fn map_state<R, T>(
 fn single(node: &Node) -> bool {
     match node {
         Node::Select {
-            selection: Selection::Exact,
+            selection: Selection::Exact | Selection::LatestWithin { .. },
             ..
         } => true,
         Node::Select {
@@ -1262,6 +1294,12 @@ fn valid_selection(records: &[Sample], at: Time, selection: &Selection) -> bool 
             records.len() <= count.get() && records.iter().all(|r| r.record.time > at)
         }
         Selection::Exact => records.len() <= 1 && records.iter().all(|r| r.record.time == at),
+        Selection::LatestWithin { age } => {
+            records.len() <= 1
+                && records
+                    .iter()
+                    .all(|r| (at.saturating_sub(*age)..=at).contains(&r.record.time))
+        }
         Selection::Window { before, after } => records.iter().all(|r| {
             r.record.time >= at.saturating_sub(*before)
                 && r.record.time <= at.saturating_add(*after)
