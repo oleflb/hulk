@@ -51,7 +51,6 @@ impl SampleIdentity<'_> {
 
 pub(super) struct OverlayInput {
     pub source: TopicSource,
-    fallback: Option<TopicSource>,
     pub selection: Selection,
     pub prefer_frame: bool,
     pub require_frame: bool,
@@ -71,7 +70,6 @@ impl OverlayInput {
         source.expected_type = Some(T::type_info());
         Self {
             source,
-            fallback: None,
             selection,
             prefer_frame: false,
             require_frame: false,
@@ -83,15 +81,16 @@ impl OverlayInput {
         self
     }
 
+    pub fn require_frame(mut self) -> Self {
+        self.require_frame = true;
+        self
+    }
+
     pub fn into_spec(mut self, namespace: &str) -> Result<InputSpec, Report> {
         let target = TargetIdentity::new(namespace)?;
-        for source in std::iter::once(&mut self.source).chain(self.fallback.iter_mut()) {
-            source.topic = TopicReference::new(&source.topic)?.resolve(&target)?;
-        }
+        self.source.topic = TopicReference::new(&self.source.topic)?.resolve(&target)?;
         Ok(InputSpec {
-            source: ros_z_debug::query::plan::Source::first_present(
-                std::iter::once(self.source).chain(self.fallback),
-            ),
+            source: self.source.into(),
             selection: self.selection,
         })
     }
@@ -104,6 +103,10 @@ pub(super) struct OverlayInputs {
 }
 
 impl OverlayInputs {
+    pub fn state(&self, slot: usize) -> Option<&State<Vec<Sample>>> {
+        self.states.get(slot)
+    }
+
     pub fn update(&mut self, inputs: &[State<Vec<Sample>>]) -> bool {
         let same = self.states.len() == inputs.len()
             && self.states.iter().zip(inputs).all(|(a, b)| match (a, b) {
