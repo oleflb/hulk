@@ -433,3 +433,99 @@ fn position_camera_once(
         *positioned = true;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::panels::map_observation::{commit, tests::sample};
+    use ros_z::time::Time;
+    use ros_z_debug::query::plan::State;
+    use types::localization::LocalizationState;
+    use types::localization::PoseEstimate;
+
+    fn frame(time: i64, x: f64) -> Frame {
+        let estimate = LocalizationEstimate {
+            state: types::localization::LocalizationState::Tracking,
+            time: Time::from_nanos(time),
+            epoch: 1,
+            generation: 2,
+            robot_to_local: PoseEstimate {
+                pose: Isometry3::identity(),
+                covariance: default(),
+            },
+            robot_to_field: Some(PoseEstimate {
+                pose: Isometry3::wrap(nalgebra::Isometry3::translation(x, 0.0, 0.0)),
+                covariance: default(),
+            }),
+        };
+        let status = LocalizationStatus {
+            time: estimate.time,
+            epoch: 1,
+            generation: 2,
+            state: LocalizationState::Tracking,
+            heading: None,
+        };
+        let ball = Some(BallState {
+            ball_in_field: linear_algebra::point![x as f32, 1.0],
+            ball_in_ground: linear_algebra::Point2::origin(),
+            ball_in_ground_velocity: linear_algebra::Vector2::zeros(),
+            last_seen_ball: std::time::UNIX_EPOCH,
+            field_side: types::field_dimensions::Side::Left,
+            source: types::world_state::BallSource::Own,
+        });
+        Frame {
+            primary: sample("/image", time as u64, time, &RosImage::default()),
+            inputs: vec![
+                State::Ready(vec![sample(
+                    "/dimensions",
+                    1,
+                    0,
+                    &FieldDimensions::SPL_2025,
+                )]),
+                State::Ready(vec![sample("/status", 2, time, &status)]),
+                State::Ready(vec![sample("/estimate", 3, time, &estimate)]),
+                State::Ready(vec![]),
+                State::Ready(vec![]),
+                State::Ready(vec![sample("/ball", 4, time, &ball)]),
+            ],
+        }
+    }
+
+    #[test]
+    fn seeks_replace_the_scene_only_with_a_resolved_frame() {
+        let settings = Settings::default();
+        let decode = |frame: &Frame| ViewerData::from_frame(frame, &settings);
+        let mut data = ViewerData::default();
+        commit(&mut data, State::Ready(Some(frame(100, 3.0))), decode).unwrap();
+        let previous_image = data.camera_frame.as_ref().unwrap().clone();
+        let mut incomplete = frame(10, 1.0);
+        incomplete.inputs[2] = State::Pending;
+        for (state, fails) in [
+            (State::Pending, false),
+            (State::Failed("query failed".into()), true),
+            (State::Ready(Some(incomplete)), true),
+        ] {
+            assert_eq!(commit(&mut data, state, decode).is_err(), fails);
+            assert_eq!(data.localization.unwrap().inner.translation.x, -3.0);
+            assert_eq!(data.ball.unwrap().ball_in_field.x(), 3.0);
+            assert!(Arc::ptr_eq(
+                &previous_image,
+                data.camera_frame.as_ref().unwrap()
+            ));
+        }
+        commit(&mut data, State::Ready(Some(frame(10, 1.0))), decode).unwrap();
+        assert_eq!(data.localization.unwrap().inner.translation.x, -1.0);
+        assert_eq!(data.ball.unwrap().ball_in_field.x(), 1.0);
+        assert_eq!(
+            data.camera_frame.as_ref().unwrap().effective_time,
+            Time::from_nanos(10)
+        );
+        let mut without_pose = frame(20, 2.0);
+        without_pose.inputs[2] = State::Ready(vec![]);
+        commit(&mut data, State::Ready(Some(without_pose)), decode).unwrap();
+        assert!(data.localization.is_none());
+
+        commit(&mut data, State::Ready(None), decode).unwrap();
+        assert!(data.camera_frame.is_none());
+    }
+}
