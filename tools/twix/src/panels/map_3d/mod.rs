@@ -2,48 +2,62 @@ use std::{sync::Arc, time::Duration};
 
 use bevy::{camera_controller::pan_orbit_camera::prelude::PanOrbitCamera, prelude::*};
 use color_eyre::Result;
+use coordinate_systems::{Field, Robot};
 use eframe::egui::Ui;
 use egui_bevy::BevyWidget;
 use kinematics::robot_kinematics::RobotKinematics;
+use linear_algebra::Isometry3;
 use ros_z::qos::{QosDurability, QosProfile};
 use ros_z_debug::{
     ObservationPolicy, SampleRecord, TargetIdentity,
     query::{
-        TimeProjection,
+        TimeEncoding, TimeProjection,
         plan::{self, Frame, InputSpec, Selection, Source},
     },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use types::field_dimensions::FieldDimensions;
+use types::{
+    field_dimensions::FieldDimensions,
+    localization::{LocalizationEstimate, LocalizationStatus},
+    time_wrapper::TimeWrapper,
+};
 
-use super::map_observation::{MapObservation, input, source};
+use super::{
+    localized_image::localization_at,
+    map_observation::{MapObservation, input, nearest, source},
+};
 use crate::{
     panel::{Panel, PanelCreationContext, PanelUiContext},
     repaint::ObservationContext,
 };
+use transforms::*;
 
 mod field;
-#[allow(dead_code, unused_imports)]
 mod robot;
-use transforms::convert_point;
 mod transforms;
 
 #[derive(Clone, PartialEq, Eq, Resource, Serialize, Deserialize)]
 #[serde(default)]
 struct Settings {
     field: bool,
+    robot: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { field: true }
+        Self {
+            field: true,
+            robot: true,
+        }
     }
 }
 
 #[derive(Default, Resource)]
 struct ViewerData {
     field_dimensions: Option<Arc<SampleRecord<FieldDimensions>>>,
+    localization: Option<Isometry3<Field, Robot>>,
+    robot_kinematics: Option<Arc<SampleRecord<TimeWrapper<RobotKinematics>>>>,
 }
 
 struct Observations {
@@ -65,19 +79,54 @@ impl Observations {
 
     fn new(context: &impl ObservationContext, settings: &Settings) -> Result<Self> {
         let target = TargetIdentity::new(context.backend().namespace())?;
+        let payload_time = TimeProjection::field(".time", TimeEncoding::RosZTime)?;
+        let estimate =
+            source::<LocalizationEstimate>(&target, "localization/estimate", payload_time.clone())?;
         let mut dimensions =
             source::<FieldDimensions>(&target, "field_dimensions", TimeProjection::SourceTime)?;
+        let mut status =
+            source::<LocalizationStatus>(&target, "localization/status", payload_time.clone())?;
         let latched = ObservationPolicy::default().with_subscriber_qos(QosProfile {
             durability: QosDurability::TransientLocal,
             ..Default::default()
         });
         dimensions.live_policy = latched;
-        let primary = Source::from(dimensions.clone()).latest(plan::cursor());
+        status.live_policy = latched;
+        let primary = Source::from(estimate.clone())
+            .latest(plan::cursor())
+            .or_else(Source::from(dimensions.clone()).latest(plan::cursor()));
         let live = Self::live(context);
-        let inputs = vec![InputSpec {
-            source: dimensions.into(),
-            selection: Selection::latest(),
-        }];
+        let inputs = vec![
+            InputSpec {
+                source: dimensions.into(),
+                selection: Selection::latest(),
+            },
+            InputSpec {
+                source: status.into(),
+                selection: if live {
+                    Selection::LatestAtCursor
+                } else {
+                    Selection::latest()
+                },
+            },
+            InputSpec {
+                source: estimate.into(),
+                selection: Selection::Bracket {
+                    max_gap: Duration::from_secs(2),
+                },
+            },
+            InputSpec {
+                source: source::<TimeWrapper<RobotKinematics>>(
+                    &target,
+                    "robot_kinematics",
+                    payload_time.clone(),
+                )?
+                .into(),
+                selection: Selection::Bracket {
+                    max_gap: Duration::from_millis(200),
+                },
+            },
+        ];
         Ok(Self {
             live,
             settings: settings.clone(),
@@ -88,8 +137,26 @@ impl Observations {
 
 impl ViewerData {
     fn from_frame(frame: &Frame, _settings: &Settings) -> Result<Self> {
+        let time = frame.primary.record.time;
+        let status = input::<LocalizationStatus>(frame, 1)?;
+        let frame_id = status
+            .last()
+            .map(|record| (record.value.epoch, record.value.generation));
+        let estimates = input::<LocalizationEstimate>(frame, 2)?;
+        let robot_kinematics = nearest(
+            input::<TimeWrapper<RobotKinematics>>(frame, 3).unwrap_or_default(),
+            time,
+            Duration::from_millis(100),
+            |record| record.value.time,
+        );
         Ok(Self {
             field_dimensions: input::<FieldDimensions>(frame, 0).unwrap_or_default().pop(),
+            localization: localization_at(
+                estimates.iter().map(|record| &record.value),
+                time,
+                frame_id,
+            ),
+            robot_kinematics,
         })
     }
 }
@@ -123,8 +190,8 @@ impl Panel for Map3DPanel {
                     brightness: 600.0,
                     ..default()
                 })
-                .add_systems(Startup, (field::setup,))
-                .add_systems(Update, (position_camera_once, field::update));
+                .add_systems(Startup, (field::setup, robot::setup))
+                .add_systems(Update, (position_camera_once, field::update, robot::update));
             widget.bevy_app.finish();
             widget.bevy_app.cleanup();
             widget
@@ -143,6 +210,7 @@ impl Panel for Map3DPanel {
     fn header_ui(&mut self, ui: &mut Ui, _context: PanelUiContext<'_>) {
         ui.menu_button("Layers", |ui| {
             ui.checkbox(&mut self.settings.field, "Field");
+            ui.checkbox(&mut self.settings.robot, "Robot");
         });
     }
 
