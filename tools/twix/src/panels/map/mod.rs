@@ -1,11 +1,17 @@
-use coordinate_systems::{Field, Ground};
+use std::time::Duration;
+
+use coordinate_systems::{Field, Ground, Robot};
 use eframe::egui::{ComboBox, Popup, PopupCloseBehavior, Ui};
-use linear_algebra::{Isometry2, point, vector};
+use linear_algebra::{Isometry2, Isometry3, point, vector};
 use ros_z::qos::{QosDurability, QosProfile};
 use ros_z_debug::{ObservationPolicy, TopicObservation};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use types::field_dimensions::FieldDimensions;
+use types::{
+    field_dimensions::FieldDimensions,
+    localization::{LocalizationEstimate, LocalizationStatus, project_ground_to_field},
+    time_wrapper::TimeWrapper,
+};
 
 use crate::panel::{Panel, PanelCreationContext, PanelUiContext};
 use twix_visualization::{
@@ -17,6 +23,8 @@ use self::layer::{EnabledLayer, Layer};
 
 mod layer;
 mod layers;
+#[allow(dead_code)]
+mod observation;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 enum PlotType {
@@ -263,5 +271,77 @@ impl Panel for MapPanel {
             .generic_paint(&painter, ground_to_field, &field_dimensions);
         self.voronoi_cells
             .generic_paint(&painter, ground_to_field, &field_dimensions);
+    }
+}
+
+#[allow(dead_code)]
+fn ground_to_field_at(
+    estimate: &LocalizationEstimate,
+    status: &LocalizationStatus,
+    ground: &TimeWrapper<Option<Isometry3<Ground, Robot>>>,
+) -> Option<Isometry2<Ground, Field>> {
+    if (estimate.epoch, estimate.generation) != (status.epoch, status.generation)
+        || estimate.time.abs_diff(ground.time) > Duration::from_millis(100)
+    {
+        return None;
+    }
+    Some(project_ground_to_field(
+        estimate.robot_to_field?.pose,
+        ground.inner?.inverse(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ros_z::time::Time;
+    use types::localization::{LocalizationState, PoseEstimate};
+
+    #[test]
+    fn replay_pose_uses_recorded_ground_transform_and_checks_freshness() {
+        let estimate = LocalizationEstimate {
+            state: LocalizationState::Tracking,
+            time: Time::from_nanos(1_000_000_000),
+            epoch: 1,
+            generation: 2,
+            robot_to_local: PoseEstimate {
+                pose: Isometry3::identity(),
+                covariance: Default::default(),
+            },
+            robot_to_field: Some(PoseEstimate {
+                pose: Isometry3::wrap(nalgebra::Isometry3::translation(3.0, 2.0, 0.5)),
+                covariance: Default::default(),
+            }),
+        };
+        let mut status = LocalizationStatus {
+            time: estimate.time,
+            epoch: 1,
+            generation: 2,
+            state: LocalizationState::Tracking,
+            heading: None,
+        };
+        let mut ground = TimeWrapper {
+            time: estimate.time,
+            inner: Some(Isometry3::wrap(nalgebra::Isometry3::translation(
+                0.2, 0.0, -0.5,
+            ))),
+        };
+        let pose = ground_to_field_at(&estimate, &status, &ground).unwrap();
+        assert!((pose.translation().x() - 3.2).abs() < 1e-6);
+        assert!((pose.translation().y() - 2.0).abs() < 1e-6);
+        status.generation = 3;
+        assert!(ground_to_field_at(&estimate, &status, &ground).is_none());
+        status.generation = 2;
+        ground.time = Time::zero();
+        assert!(ground_to_field_at(&estimate, &status, &ground).is_none());
+        ground.time = estimate.time;
+        ground.inner = None;
+        assert!(ground_to_field_at(&estimate, &status, &ground).is_none());
+        ground.inner = Some(Isometry3::identity());
+        let estimate = LocalizationEstimate {
+            robot_to_field: None,
+            ..estimate
+        };
+        assert!(ground_to_field_at(&estimate, &status, &ground).is_none());
     }
 }
