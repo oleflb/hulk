@@ -21,6 +21,7 @@ use types::{
     field_dimensions::FieldDimensions,
     localization::{LocalizationEstimate, LocalizationStatus},
     time_wrapper::TimeWrapper,
+    world_state::BallState,
 };
 
 use super::{
@@ -33,6 +34,7 @@ use crate::{
 };
 use transforms::*;
 
+mod ball;
 mod field;
 mod robot;
 mod transforms;
@@ -42,6 +44,7 @@ mod transforms;
 struct Settings {
     field: bool,
     robot: bool,
+    ball: bool,
 }
 
 impl Default for Settings {
@@ -49,6 +52,7 @@ impl Default for Settings {
         Self {
             field: true,
             robot: true,
+            ball: true,
         }
     }
 }
@@ -58,6 +62,7 @@ struct ViewerData {
     field_dimensions: Option<Arc<SampleRecord<FieldDimensions>>>,
     localization: Option<Isometry3<Field, Robot>>,
     robot_kinematics: Option<Arc<SampleRecord<TimeWrapper<RobotKinematics>>>>,
+    ball: Option<BallState>,
 }
 
 struct Observations {
@@ -96,7 +101,7 @@ impl Observations {
             .latest(plan::cursor())
             .or_else(Source::from(dimensions.clone()).latest(plan::cursor()));
         let live = Self::live(context);
-        let inputs = vec![
+        let mut inputs = vec![
             InputSpec {
                 source: dimensions.into(),
                 selection: Selection::latest(),
@@ -127,6 +132,17 @@ impl Observations {
                 },
             },
         ];
+        if settings.ball {
+            inputs.push(InputSpec {
+                source: source::<Option<BallState>>(
+                    &target,
+                    "ball_state",
+                    TimeProjection::SourceTime,
+                )?
+                .into(),
+                selection: Selection::latest(),
+            });
+        }
         Ok(Self {
             live,
             settings: settings.clone(),
@@ -136,7 +152,7 @@ impl Observations {
 }
 
 impl ViewerData {
-    fn from_frame(frame: &Frame, _settings: &Settings) -> Result<Self> {
+    fn from_frame(frame: &Frame, settings: &Settings) -> Result<Self> {
         let time = frame.primary.record.time;
         let status = input::<LocalizationStatus>(frame, 1)?;
         let frame_id = status
@@ -149,6 +165,15 @@ impl ViewerData {
             Duration::from_millis(100),
             |record| record.value.time,
         );
+        let slot = 4;
+        let ball = if settings.ball {
+            input::<Option<BallState>>(frame, slot)
+                .unwrap_or_default()
+                .last()
+                .and_then(|record| record.value)
+        } else {
+            None
+        };
         Ok(Self {
             field_dimensions: input::<FieldDimensions>(frame, 0).unwrap_or_default().pop(),
             localization: localization_at(
@@ -157,6 +182,7 @@ impl ViewerData {
                 frame_id,
             ),
             robot_kinematics,
+            ball,
         })
     }
 }
@@ -190,8 +216,16 @@ impl Panel for Map3DPanel {
                     brightness: 600.0,
                     ..default()
                 })
-                .add_systems(Startup, (field::setup, robot::setup))
-                .add_systems(Update, (position_camera_once, field::update, robot::update));
+                .add_systems(Startup, (field::setup, robot::setup, ball::setup))
+                .add_systems(
+                    Update,
+                    (
+                        position_camera_once,
+                        field::update,
+                        robot::update,
+                        ball::update,
+                    ),
+                );
             widget.bevy_app.finish();
             widget.bevy_app.cleanup();
             widget
@@ -211,6 +245,7 @@ impl Panel for Map3DPanel {
         ui.menu_button("Layers", |ui| {
             ui.checkbox(&mut self.settings.field, "Field");
             ui.checkbox(&mut self.settings.robot, "Robot");
+            ui.checkbox(&mut self.settings.ball, "Ball");
         });
     }
 

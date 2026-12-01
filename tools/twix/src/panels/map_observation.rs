@@ -146,3 +146,34 @@ pub(super) fn nearest<T>(
         .min_by_key(|record| stamp(record).abs_diff(time))?;
     (stamp(&record).abs_diff(time) <= tolerance).then_some(record)
 }
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use ros_z::message::WireEncoder;
+    use ros_z_debug::query::{RawRecord, TopicInfo, plan::Sample};
+
+    pub(in crate::panels) fn sample<T: Message>(
+        topic: &str,
+        id: u64,
+        time: i64,
+        value: &T,
+    ) -> Sample {
+        Sample {
+            topic: TopicInfo {
+                name: topic.into(),
+                type_info: T::type_info(),
+                schema: None,
+                error: None,
+            },
+            record: Arc::new(RawRecord {
+                publication: None,
+                id,
+                time: Time::from_nanos(time),
+                source_time: Time::from_nanos(time),
+                log_time: None,
+                data: T::Codec::serialize(value).unwrap().into(),
+            }),
+        }
+    }
+}
