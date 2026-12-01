@@ -47,7 +47,7 @@ impl<T: Layer<Field>> GenericLayer for EnabledLayer<T, Field> {
         _ground_to_field: Isometry2<Ground, Field>,
         field_dimensions: &FieldDimensions,
     ) {
-        self.paint_or_disable(painter, field_dimensions)
+        self.paint(painter, field_dimensions)
     }
 }
 
@@ -58,7 +58,7 @@ impl<T: Layer<Ground>> GenericLayer for EnabledLayer<T, Ground> {
         ground_to_field: Isometry2<Ground, Field>,
         field_dimensions: &FieldDimensions,
     ) {
-        self.paint_or_disable(
+        self.paint(
             &painter.transform_painter(ground_to_field.inverse()),
             field_dimensions,
         )
