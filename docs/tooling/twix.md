@@ -86,10 +86,19 @@ Choose a panel from the **+** picker.
 | Text | Display a topic's latest payload or a selected field as JSON. |
 | Image | Display the latest raw camera frame from a `Nv12Image` or ROS `Image` topic, defaulting to `inputs/left_image`. |
 | Map | Display field or ground views with selectable layers for robot pose, balls, obstacles, and paths. |
+| [3D Map](#3d-map) | Display the field, articulated K1 robot, camera, and field-mark associations. |
 | Parameter | Discover nodes with remote parameter services, display snapshots or selected paths as JSON, and write selected paths to active layers with revision checks. |
 | Audio | Display microphone spectra and a waterfall for the selected channel, defaulting to `audio_spectrums`. |
 | [Plot](#plot-panel) | Compare numeric topics or fields over time. |
 | [Timeline](#mcap-timeline) | Seek and play back an MCAP recording. |
+
+## 3D Map
+
+Select **3D Map** in the panel selector. Its **Layers** menu independently toggles the field, articulated K1 robot, camera frustum/image plane, and field-mark associations. Drag with the left mouse button to orbit, drag with the right button to pan, and scroll to zoom. Layer settings are saved with the layout.
+
+With the camera enabled, Live selects the newest exposure in the last 500 ms with matching localization and camera brackets. The robot and camera are placed at that exposure. If no image qualifies or the camera is disabled, the robot uses the latest localization estimate. Field-relative placement requires tracking in the matching epoch and generation. Associations must match the displayed timestamp; missing associations do not hide the camera or robot.
+
+K1 meshes are compiled into Twix; no mesh files or source checkout are needed at runtime. The panel requires a WGPU-capable graphics adapter.
 
 ## Topic and field selection
 
