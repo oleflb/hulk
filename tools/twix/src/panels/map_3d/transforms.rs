@@ -1,10 +1,16 @@
 use super::ViewerData;
-use bevy::prelude::*;
+use bevy::{asset::RenderAssetUsages, mesh::PrimitiveTopology, prelude::*};
 
 pub(super) fn robot_to_display(data: &ViewerData) -> Option<nalgebra::Isometry3<f32>> {
     data.localization
         .as_ref()
         .map(|field_to_robot| field_to_robot.inverse().inner)
+}
+
+pub(super) fn empty_mesh(topology: PrimitiveTopology) -> Mesh {
+    let mut mesh = Mesh::new(topology, RenderAssetUsages::RENDER_WORLD);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, Vec::<[f32; 3]>::new());
+    mesh
 }
 
 pub(super) fn transform_from_isometry(isometry: nalgebra::Isometry3<f32>) -> Transform {

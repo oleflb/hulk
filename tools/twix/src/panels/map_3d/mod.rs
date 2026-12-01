@@ -15,9 +15,11 @@ use ros_z_debug::{
         plan::{self, Frame, InputSpec, Selection, Source},
     },
 };
+use ros2::sensor_msgs::image::Image as RosImage;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use types::{
+    camera_geometry::CameraGeometry,
     field_dimensions::FieldDimensions,
     localization::{LocalizationEstimate, LocalizationStatus},
     time_wrapper::TimeWrapper,
@@ -25,7 +27,7 @@ use types::{
 };
 
 use super::{
-    localized_image::localization_at,
+    localized_image::{CAMERA_GAP, camera_at, live_image, localization_at},
     map_observation::{MapObservation, input, nearest, source},
 };
 use crate::{
@@ -35,7 +37,6 @@ use crate::{
 use transforms::*;
 
 mod ball;
-#[allow(dead_code)]
 mod camera;
 mod field;
 mod robot;
@@ -46,6 +47,7 @@ mod transforms;
 struct Settings {
     field: bool,
     robot: bool,
+    camera: bool,
     ball: bool,
 }
 
@@ -54,6 +56,7 @@ impl Default for Settings {
         Self {
             field: true,
             robot: true,
+            camera: true,
             ball: true,
         }
     }
@@ -64,6 +67,8 @@ struct ViewerData {
     field_dimensions: Option<Arc<SampleRecord<FieldDimensions>>>,
     localization: Option<Isometry3<Field, Robot>>,
     robot_kinematics: Option<Arc<SampleRecord<TimeWrapper<RobotKinematics>>>>,
+    camera: Option<(CameraGeometry, [u32; 2])>,
+    camera_frame: Option<Arc<SampleRecord<RosImage>>>,
     ball: Option<BallState>,
 }
 
@@ -99,7 +104,7 @@ impl Observations {
         });
         dimensions.live_policy = latched;
         status.live_policy = latched;
-        let primary = Source::from(estimate.clone())
+        let mut primary = Source::from(estimate.clone())
             .latest(plan::cursor())
             .or_else(Source::from(dimensions.clone()).latest(plan::cursor()));
         let live = Self::live(context);
@@ -134,6 +139,35 @@ impl Observations {
                 },
             },
         ];
+        if settings.camera {
+            let geometry = InputSpec {
+                source: source::<TimeWrapper<CameraGeometry>>(
+                    &target,
+                    "camera_geometry",
+                    payload_time.clone(),
+                )?
+                .into(),
+                selection: Selection::Bracket {
+                    max_gap: CAMERA_GAP,
+                },
+            };
+            let images = Source::from(source::<RosImage>(
+                &target,
+                "inputs/left_image",
+                TimeProjection::field(".header.stamp", TimeEncoding::RosTime)?,
+            )?);
+            primary = if live {
+                live_image(
+                    &images,
+                    &[inputs[2].clone(), geometry.clone()],
+                    &[],
+                    primary,
+                )
+            } else {
+                images.latest(plan::cursor()).or_else(primary)
+            };
+            inputs.push(geometry);
+        }
         if settings.ball {
             inputs.push(InputSpec {
                 source: source::<Option<BallState>>(
@@ -167,7 +201,13 @@ impl ViewerData {
             Duration::from_millis(100),
             |record| record.value.time,
         );
-        let slot = 4;
+        let mut slot = 4;
+        let geometry = if settings.camera {
+            slot += 1;
+            camera_at(frame.inputs.get(slot - 1), time).ok().flatten()
+        } else {
+            None
+        };
         let ball = if settings.ball {
             input::<Option<BallState>>(frame, slot)
                 .unwrap_or_default()
@@ -176,6 +216,15 @@ impl ViewerData {
         } else {
             None
         };
+        let camera_frame: Option<Arc<SampleRecord<RosImage>>> =
+            if frame.primary.topic.type_info == <RosImage as ros_z::Message>::type_info() {
+                Some(ros_z_debug::query::decode_record(
+                    &frame.primary.record,
+                    &frame.primary.topic,
+                )?)
+            } else {
+                None
+            };
         Ok(Self {
             field_dimensions: input::<FieldDimensions>(frame, 0).unwrap_or_default().pop(),
             localization: localization_at(
@@ -184,6 +233,12 @@ impl ViewerData {
                 frame_id,
             ),
             robot_kinematics,
+            camera: geometry.zip(
+                camera_frame
+                    .as_ref()
+                    .map(|image| [image.value.width, image.value.height]),
+            ),
+            camera_frame,
             ball,
         })
     }
@@ -218,13 +273,17 @@ impl Panel for Map3DPanel {
                     brightness: 600.0,
                     ..default()
                 })
-                .add_systems(Startup, (field::setup, robot::setup, ball::setup))
+                .add_systems(
+                    Startup,
+                    (field::setup, robot::setup, camera::setup, ball::setup),
+                )
                 .add_systems(
                     Update,
                     (
                         position_camera_once,
                         field::update,
                         robot::update,
+                        (camera::update_camera_image, camera::update_camera_viewport).chain(),
                         ball::update,
                     ),
                 );
@@ -247,6 +306,7 @@ impl Panel for Map3DPanel {
         ui.menu_button("Layers", |ui| {
             ui.checkbox(&mut self.settings.field, "Field");
             ui.checkbox(&mut self.settings.robot, "Robot");
+            ui.checkbox(&mut self.settings.camera, "Camera");
             ui.checkbox(&mut self.settings.ball, "Ball");
         });
     }
