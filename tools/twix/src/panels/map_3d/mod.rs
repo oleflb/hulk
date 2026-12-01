@@ -4,6 +4,7 @@ use bevy::{camera_controller::pan_orbit_camera::prelude::PanOrbitCamera, prelude
 use color_eyre::Result;
 use eframe::egui::Ui;
 use egui_bevy::BevyWidget;
+use kinematics::robot_kinematics::RobotKinematics;
 use ros_z::qos::{QosDurability, QosProfile};
 use ros_z_debug::{
     ObservationPolicy, SampleRecord, TargetIdentity,
