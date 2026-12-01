@@ -7,6 +7,7 @@ use eframe::egui::Ui;
 use egui_bevy::BevyWidget;
 use kinematics::robot_kinematics::RobotKinematics;
 use linear_algebra::Isometry3;
+use projection::camera_matrix::CameraMatrix;
 use ros_z::qos::{QosDurability, QosProfile};
 use ros_z_debug::{
     ObservationPolicy, SampleRecord, TargetIdentity,
@@ -23,6 +24,7 @@ use types::{
     field_dimensions::FieldDimensions,
     localization::{LocalizationEstimate, LocalizationStatus},
     time_wrapper::TimeWrapper,
+    visual_localization::VisualLocalizationFrame as FieldMarkAssociations,
     world_state::BallState,
 };
 
@@ -36,6 +38,7 @@ use crate::{
 };
 use transforms::*;
 
+mod associations;
 mod ball;
 mod camera;
 mod field;
@@ -48,6 +51,7 @@ struct Settings {
     field: bool,
     robot: bool,
     camera: bool,
+    associations: bool,
     ball: bool,
 }
 
@@ -57,6 +61,7 @@ impl Default for Settings {
             field: true,
             robot: true,
             camera: true,
+            associations: false,
             ball: true,
         }
     }
@@ -67,8 +72,10 @@ struct ViewerData {
     field_dimensions: Option<Arc<SampleRecord<FieldDimensions>>>,
     localization: Option<Isometry3<Field, Robot>>,
     robot_kinematics: Option<Arc<SampleRecord<TimeWrapper<RobotKinematics>>>>,
+    camera_matrix: Option<CameraMatrix>,
     camera: Option<(CameraGeometry, [u32; 2])>,
     camera_frame: Option<Arc<SampleRecord<RosImage>>>,
+    field_mark_associations: Option<Arc<SampleRecord<TimeWrapper<FieldMarkAssociations>>>>,
     ball: Option<BallState>,
 }
 
@@ -168,6 +175,28 @@ impl Observations {
             };
             inputs.push(geometry);
         }
+        if settings.associations {
+            inputs.push(InputSpec {
+                source: source::<TimeWrapper<CameraMatrix>>(
+                    &target,
+                    "camera_matrix",
+                    payload_time.clone(),
+                )?
+                .into(),
+                selection: Selection::Bracket {
+                    max_gap: Duration::from_millis(200),
+                },
+            });
+            inputs.push(InputSpec {
+                source: source::<TimeWrapper<FieldMarkAssociations>>(
+                    &target,
+                    "field_mark_association/visual_localization",
+                    payload_time,
+                )?
+                .into(),
+                selection: Selection::Exact,
+            });
+        }
         if settings.ball {
             inputs.push(InputSpec {
                 source: source::<Option<BallState>>(
@@ -208,6 +237,29 @@ impl ViewerData {
         } else {
             None
         };
+        let camera_matrix = if settings.associations {
+            slot += 1;
+            nearest(
+                input::<TimeWrapper<CameraMatrix>>(frame, slot - 1).unwrap_or_default(),
+                time,
+                Duration::from_millis(100),
+                |record| record.value.time,
+            )
+            .map(|record| record.value.inner.clone())
+        } else {
+            None
+        };
+        let field_mark_associations = if settings.associations {
+            slot += 1;
+            input::<TimeWrapper<FieldMarkAssociations>>(frame, slot - 1)
+                .unwrap_or_default()
+                .pop()
+                .filter(|record| {
+                    Some((record.value.inner.epoch, record.value.inner.generation)) == frame_id
+                })
+        } else {
+            None
+        };
         let ball = if settings.ball {
             input::<Option<BallState>>(frame, slot)
                 .unwrap_or_default()
@@ -233,12 +285,14 @@ impl ViewerData {
                 frame_id,
             ),
             robot_kinematics,
+            camera_matrix,
             camera: geometry.zip(
                 camera_frame
                     .as_ref()
                     .map(|image| [image.value.width, image.value.height]),
             ),
             camera_frame,
+            field_mark_associations,
             ball,
         })
     }
@@ -275,7 +329,13 @@ impl Panel for Map3DPanel {
                 })
                 .add_systems(
                     Startup,
-                    (field::setup, robot::setup, camera::setup, ball::setup),
+                    (
+                        field::setup,
+                        robot::setup,
+                        camera::setup,
+                        associations::setup,
+                        ball::setup,
+                    ),
                 )
                 .add_systems(
                     Update,
@@ -284,6 +344,7 @@ impl Panel for Map3DPanel {
                         field::update,
                         robot::update,
                         (camera::update_camera_image, camera::update_camera_viewport).chain(),
+                        associations::update,
                         ball::update,
                     ),
                 );
@@ -307,6 +368,7 @@ impl Panel for Map3DPanel {
             ui.checkbox(&mut self.settings.field, "Field");
             ui.checkbox(&mut self.settings.robot, "Robot");
             ui.checkbox(&mut self.settings.camera, "Camera");
+            ui.checkbox(&mut self.settings.associations, "Associations");
             ui.checkbox(&mut self.settings.ball, "Ball");
         });
     }
