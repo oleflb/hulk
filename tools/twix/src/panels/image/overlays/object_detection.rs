@@ -42,7 +42,7 @@ impl ImageOverlay for ObjectDetectionOverlay {
                 Selection::Exact,
                 TimeProjection::SourceTime,
             )
-            .prefer_frame(),
+            .require_frame(),
         ]
     }
 

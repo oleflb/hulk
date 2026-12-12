@@ -320,8 +320,7 @@ mod tests {
     }
 
     #[test]
-    fn field_lines_render_without_associations_and_clear_on_stale_live_frames() -> Result<(), Report>
-    {
+    fn field_lines_render_without_associations() -> Result<(), Report> {
         use crate::panels::image::image_overlay::ImageOverlays;
         use ros_z_debug::query::plan::Frame;
         use serde_json::json;
@@ -391,16 +390,13 @@ mod tests {
                 State::Failed("missing topic".into()),
             ],
         };
-        overlays.prepare(&frame, Some(time));
+        overlays.prepare(&frame);
         assert!(renders_field_lines(|painter| overlays.paint(painter, time)));
-        overlays.prepare(&frame, Some(time.saturating_add(Duration::from_secs(1))));
-        assert!(!renders_field_lines(|painter| overlays.paint(painter, time)));
         Ok(())
     }
 
     #[test]
-    fn exposure_snapshot_requires_matching_pose_generation_and_recovers_delayed_inputs()
-    -> Result<(), Report> {
+    fn exposure_prefers_a_matching_pose_at_or_after_the_image() -> Result<(), Report> {
         let mut overlay = ProjectedFieldLinesOverlay::default();
         let epoch = 1;
         let camera = |time| {

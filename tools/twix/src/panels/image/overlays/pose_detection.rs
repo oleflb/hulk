@@ -58,7 +58,9 @@ type Detections = TimeWrapper<Vec<Pose<YOLOObjectLabel>>>;
 
 impl ImageOverlay for PoseDetectionOverlay {
     fn inputs(&self) -> Vec<OverlayInput> {
-        vec![OverlayInput::wrapped::<Detections>("detected_poses", Selection::Exact).prefer_frame()]
+        vec![
+            OverlayInput::wrapped::<Detections>("detected_poses", Selection::Exact).require_frame(),
+        ]
     }
 
     fn prepare(&mut self, time: Time, inputs: &mut OverlayInputs) -> Result<(), Report> {

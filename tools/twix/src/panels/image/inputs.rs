@@ -52,7 +52,6 @@ impl SampleIdentity<'_> {
 pub(super) struct OverlayInput {
     pub source: TopicSource,
     pub selection: Selection,
-    pub prefer_frame: bool,
     pub require_frame: bool,
 }
 
@@ -71,14 +70,8 @@ impl OverlayInput {
         Self {
             source,
             selection,
-            prefer_frame: false,
             require_frame: false,
         }
-    }
-
-    pub fn prefer_frame(mut self) -> Self {
-        self.prefer_frame = true;
-        self
     }
 
     pub fn require_frame(mut self) -> Self {

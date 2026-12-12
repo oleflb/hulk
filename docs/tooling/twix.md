@@ -184,9 +184,9 @@ See [MCAP replay](https://github.com/HULKs/hulk/blob/main/tools/mcap-replay/READ
 
 The Image panel defaults to `inputs/left_image`.
 X5 NV12 topics use the capture time in the message metadata. ROS image topics use `.header.stamp`.
-In Live mode, Twix searches the last 500 ms for the newest image with exact results from the enabled detectors and, for projected field lines, nearby localization and a camera bracket at the exposure. A newer detection without its image does not displace a complete match. If no image matches everything, Twix prefers bracketed field lines, then detections alone, then the latest raw image. When both detectors are enabled, a shared exposure is preferred, followed by object and then pose detections. The lookback is a maximum age, not a fixed delay.
+In Live mode, Twix shows the newest image from the last 200 ms with matching inputs for all enabled detectors and Projected Field Lines. Detectors must match the exposure exactly; an empty result counts. Field lines require camera geometry and a nearby localization estimate. If no image matches, Twix shows the latest image with whatever overlays match it. Live skips intermediate images and never steps backwards.
 Replay selects the newest image at or before the timeline cursor, independently of overlay availability. The same plan attaches inputs against that image's acquisition time, including results published or logged later than the cursor. Partial responses can display the image while optional overlay indexes are still building.
-Each overlay prepares and draws independently. Empty detections are valid data; missing, invalid, or failed inputs suppress only the affected overlay. Late results can populate a still-displayed frame, but cannot paint on another frame.
+Each overlay draws only against the displayed exposure. Late inputs can update overlays on the current image without decoding it again.
 Image-topic, namespace, backend, or overlay-selection changes rebuild the plan observation. Compatible Live feeds remain shared, and overlay-only changes retain the image render cache.
 The Horizon overlay interpolates compatible camera matrices over brackets spanning at most 100 ms.
 

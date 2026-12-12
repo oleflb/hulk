@@ -169,7 +169,7 @@ impl Observations {
                 live_image(
                     &images,
                     &[inputs[2].clone(), geometry.clone()],
-                    &[],
+                    Duration::from_millis(500),
                     primary,
                 )
             } else {
