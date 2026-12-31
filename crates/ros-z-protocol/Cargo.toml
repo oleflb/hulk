@@ -11,10 +11,14 @@ ros-z-schema = { workspace = true }
 serde = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 zenoh = { workspace = true }
 
-[dev-dependencies]
-zenoh = { workspace = true }
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2", features = ["js"] }
+zenoh-keyexpr = "1.9.0"
+zenoh-protocol = { version = "1.9.0", default-features = false }
 
 [package.metadata.docs.rs]
 all-features = true

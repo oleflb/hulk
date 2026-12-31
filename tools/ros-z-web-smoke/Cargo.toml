@@ -1,0 +1,21 @@
+[package]
+name = "ros-z-web-smoke"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Keep the experimental browser transport out of the native workspace's lockfile.
+[workspace]
+
+[dependencies]
+embassy-executor = { version = "0.9.1", features = ["arch-wasm", "executor-thread"] }
+embassy-sync = "0.7.2"
+embassy-time = { version = "0.5.0", features = ["wasm"] }
+ros-z-protocol = { path = "../../crates/ros-z-protocol" }
+ros-z-debug = { path = "../../crates/ros-z-debug" }
+ros-z-web = { path = "../../crates/ros-z-web", features = ["debug"] }
+wasm-bindgen = "0.2"
+
+[patch.crates-io]
+# The pinned upstream WASM example uses this WebSocket implementation.
+yawc = { git = "https://github.com/infinitefield/yawc", rev = "b43b05d51e18345d228b72c4f12a93e2f51df9d8" }

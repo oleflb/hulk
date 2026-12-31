@@ -4,12 +4,10 @@
 //! - Topic: `rt/<topic>/<type>/<hash>`
 //! - Liveliness: `@ros_z/<zid>/<nid>/<eid>/<kind>/<ns>/<name>[/<topic>/<type>/<hash>/<qos>]`
 
-use zenoh::{key_expr::KeyExpr, session::ZenohId};
-
 use crate::{
     entity::{
         EndpointEntity, EndpointKind, Entity, EntityConversionError, EntityKind, LivelinessKE,
-        NodeEntity, SchemaHash, TopicKE, TypeInfo,
+        NodeEntity, ProtocolKeyExpr, SchemaHash, TopicKE, TypeInfo, ZenohId,
     },
     error::{ProtocolError, Result},
     qos::QosProfile,
@@ -20,7 +18,7 @@ pub const EMPTY_PLACEHOLDER: &str = "%";
 
 const ESCAPE_CHAR: char = '%';
 
-fn key_expr(expression: String) -> Result<zenoh::key_expr::KeyExpr<'static>> {
+fn key_expr(expression: String) -> Result<ProtocolKeyExpr> {
     expression
         .clone()
         .try_into()
@@ -30,6 +28,13 @@ fn key_expr(expression: String) -> Result<zenoh::key_expr::KeyExpr<'static>> {
 fn stripped_topic(topic: &str) -> &str {
     let topic = topic.strip_prefix('/').unwrap_or(topic);
     topic.strip_suffix('/').unwrap_or(topic)
+}
+
+pub fn transient_local_replay_key(
+    topic_key_expr: impl std::fmt::Display,
+    publisher_global_id: crate::entity::EndpointGlobalId,
+) -> String {
+    format!("{topic_key_expr}/__ros_z_transient_local/{publisher_global_id}")
 }
 
 pub fn topic_key_expr(entity: &EndpointEntity) -> Result<TopicKE> {
@@ -101,7 +106,7 @@ pub fn node_liveliness_key_expr(entity: &NodeEntity) -> Result<LivelinessKE> {
     Ok(LivelinessKE::new(key_expr(ke)?))
 }
 
-fn parse_liveliness_inner(ke: &KeyExpr) -> std::result::Result<Entity, EntityConversionError> {
+fn parse_liveliness_inner(ke: &str) -> std::result::Result<Entity, EntityConversionError> {
     use EntityConversionError::*;
 
     let mut iter = ke.split('/');
@@ -178,7 +183,13 @@ fn parse_liveliness_inner(ke: &KeyExpr) -> std::result::Result<Entity, EntityCon
     Ok(entity)
 }
 
-pub fn parse_liveliness(ke: &KeyExpr) -> Result<Entity> {
+#[cfg(not(target_arch = "wasm32"))]
+pub fn parse_liveliness(ke: &zenoh::key_expr::KeyExpr<'_>) -> Result<Entity> {
+    parse_liveliness_str(ke.as_str())
+}
+
+/// Decode a ROS-Z liveliness key already validated by the transport.
+pub fn parse_liveliness_str(ke: &str) -> Result<Entity> {
     parse_liveliness_inner(ke).map_err(|source| ProtocolError::ParseLiveliness {
         key_expr: ke.to_string(),
         source,

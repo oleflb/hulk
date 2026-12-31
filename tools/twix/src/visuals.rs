@@ -3,7 +3,10 @@ use std::{
     str::FromStr,
 };
 
-use eframe::egui::{self, Context};
+use eframe::{
+    Storage,
+    egui::{self, Context},
+};
 
 #[derive(Debug)]
 pub enum Visuals {
@@ -12,6 +15,17 @@ pub enum Visuals {
 }
 
 impl Visuals {
+    pub fn load(storage: Option<&dyn Storage>) -> Self {
+        storage
+            .and_then(|storage| storage.get_string("style"))
+            .and_then(|theme| theme.parse().ok())
+            .unwrap_or(Self::Dark)
+    }
+
+    pub fn save(&self, storage: &mut dyn Storage) {
+        storage.set_string("style", self.to_string());
+    }
+
     pub fn iter() -> Vec<Visuals> {
         vec![Visuals::Dark, Visuals::Light]
     }

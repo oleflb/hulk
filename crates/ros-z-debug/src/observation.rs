@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeSet,
     future::Future,
     marker::PhantomData,
     sync::{Arc, Weak},
@@ -7,22 +6,19 @@ use std::{
 };
 
 use parking_lot::Mutex;
-use ros_z::{
-    Message,
-    dynamic::{DynamicPayload, TopicSchemaFingerprint, topic_schema_fingerprints_from_publishers},
-    entity::{EndpointEntity, TypeInfo},
-    node::Node,
-    qos::QosDurability,
-    time::Time,
-    topic_name::qualify_service_name,
-};
+#[cfg(not(target_arch = "wasm32"))]
+use ros_z::node::Node;
+use ros_z::{Message, dynamic::DynamicPayload, time::Time};
+#[cfg(not(target_arch = "wasm32"))]
+mod native;
+#[cfg(not(target_arch = "wasm32"))]
+use native::*;
 use tokio::sync::{broadcast, watch};
 
 use crate::{
-    CachedSubscription, CachedSubscriptionBuilder, CachedSubscriptionStatusSnapshot,
-    CachedSubscriptionUpdate, CachedSubscriptionUpdateReceiver, Error, JsonRenderPolicy,
-    ObservationPolicy, Result, RetentionPolicy, TargetIdentity, TopicReference,
-    builder::inferred_durability,
+    CachedSubscription, CachedSubscriptionStatusSnapshot, CachedSubscriptionUpdate,
+    CachedSubscriptionUpdateReceiver, JsonRenderPolicy, ObservationPolicy, Result, RetentionPolicy,
+    TargetIdentity, TopicReference,
     query::{Connection, PlanStatus, TimeProjection},
     sample::{dynamic_record_json_value, dynamic_record_to_json_sample},
 };
@@ -232,7 +228,8 @@ pub struct TopicObserver {
 }
 
 struct TopicObserverInner {
-    node: Arc<Node>,
+    #[cfg(not(target_arch = "wasm32"))]
+    node: Option<Arc<Node>>,
     options: Mutex<TopicObserverOptions>,
     target_sender: watch::Sender<InheritedTarget>,
 }
@@ -244,16 +241,24 @@ struct InheritedTarget {
     backend_generation: u64,
 }
 
-struct ObservationTaskContext {
-    _observer: Arc<TopicObserverInner>,
-    node: Arc<Node>,
-    schema_discovery_timeout: Duration,
-    retry_delay: Duration,
-    target_receiver: watch::Receiver<InheritedTarget>,
-    graph_revisions: ros_z::graph::GraphRevisionWatch,
-}
-
 impl TopicObserver {
+    /// Observe exclusively through a query backend, without owning a native node.
+    pub fn from_connection(connection: Connection, options: TopicObserverOptions) -> Self {
+        let (target_sender, _) = watch::channel(InheritedTarget {
+            target_identity: options.target_identity().clone(),
+            connection: Some(connection),
+            backend_generation: 0,
+        });
+        Self {
+            inner: Arc::new(TopicObserverInner {
+                #[cfg(not(target_arch = "wasm32"))]
+                node: None,
+                options: Mutex::new(options),
+                target_sender,
+            }),
+        }
+    }
+
     /// Route observations through a query backend; changing the connection retargets existing handles.
     pub fn set_backend(&self, connection: Connection) {
         self.inner.target_sender.send_modify(|inherited| {
@@ -262,6 +267,7 @@ impl TopicObserver {
         });
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     /// Create an observer using `node` for underlying debug subscriptions.
     pub fn new(node: Arc<Node>, options: TopicObserverOptions) -> Self {
         let (target_sender, _) = watch::channel(InheritedTarget {
@@ -271,7 +277,7 @@ impl TopicObserver {
         });
         Self {
             inner: Arc::new(TopicObserverInner {
-                node,
+                node: Some(node),
                 options: Mutex::new(options),
                 target_sender,
             }),
@@ -326,15 +332,16 @@ impl TopicObserver {
         ))
     }
 
-    fn task_context(&self) -> ObservationTaskContext {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn task_context(&self, node: &Arc<Node>) -> ObservationTaskContext {
         let options = self.inner.options.lock().clone();
         ObservationTaskContext {
             _observer: Arc::clone(&self.inner),
-            node: Arc::clone(&self.inner.node),
+            node: Arc::clone(node),
             schema_discovery_timeout: options.schema_discovery_timeout,
             retry_delay: options.retry_delay,
             target_receiver: self.inner.target_sender.subscribe(),
-            graph_revisions: self.inner.node.graph().watch_revisions(),
+            graph_revisions: node.graph().watch_revisions(),
         }
     }
 }
@@ -440,37 +447,46 @@ where
 {
     /// Spawn the background task and return the live observation handle.
     pub fn spawn(self) -> TopicObservation<T> {
-        let (desired_sender, desired_receiver) = watch::channel(DesiredObservation {
-            projection: self.projection,
-            topic: self.topic,
-            namespace: self.namespace,
-            node_name: self.node_name,
-            policy: self.policy,
-            reconnect_revision: 0,
-        });
-        let (updates, _) = broadcast::channel(self.policy.update_buffer_capacity().get());
-        let state = Arc::new(Mutex::new(TopicObservationState {
-            status: TopicObservationStatus::Building,
-            display_cache: None,
-            backend_generation: 0,
-            updates: Some(updates),
-        }));
-        let task = self.observer.task_context();
-        let controls = TopicObservationControls {
-            desired_sender,
-            target_receiver: task.target_receiver.clone(),
-        };
-        tokio::spawn(run_typed_observation::<T>(
-            task,
-            desired_receiver,
-            Arc::downgrade(&state),
-        ));
-        TopicObservation { state, controls }
+        self.spawn_with(
+            crate::query::typed::typed_cache::<T>,
+            #[cfg(not(target_arch = "wasm32"))]
+            |task, desired, state| {
+                tokio::spawn(run_typed_observation(task, desired, state));
+            },
+        )
     }
 }
 
 impl TopicObservationBuilder<DynamicPayload> {
     fn spawn_dynamic(self) -> TopicObservation<DynamicPayload> {
+        self.spawn_with(
+            crate::query::typed::dynamic_cache,
+            #[cfg(not(target_arch = "wasm32"))]
+            |task, desired, state| {
+                tokio::spawn(run_dynamic_observation(task, desired, state));
+            },
+        )
+    }
+}
+
+type CacheBuilder<T> = fn(
+    &Connection,
+    TopicReference,
+    &TargetIdentity,
+    ObservationPolicy,
+    TimeProjection,
+) -> Result<CachedSubscription<T>>;
+
+impl<T: Send + Sync + 'static> TopicObservationBuilder<T> {
+    fn spawn_with(
+        self,
+        build: CacheBuilder<T>,
+        #[cfg(not(target_arch = "wasm32"))] spawn_node: impl FnOnce(
+            ObservationTaskContext,
+            watch::Receiver<DesiredObservation>,
+            Weak<Mutex<TopicObservationState<T>>>,
+        ),
+    ) -> TopicObservation<T> {
         let (desired_sender, desired_receiver) = watch::channel(DesiredObservation {
             projection: self.projection,
             topic: self.topic,
@@ -486,15 +502,24 @@ impl TopicObservationBuilder<DynamicPayload> {
             backend_generation: 0,
             updates: Some(updates),
         }));
-        let task = self.observer.task_context();
         let controls = TopicObservationControls {
             desired_sender,
-            target_receiver: task.target_receiver.clone(),
+            target_receiver: self.observer.inner.target_sender.subscribe(),
         };
-        tokio::spawn(run_dynamic_observation(
-            task,
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(node) = &self.observer.inner.node {
+            spawn_node(
+                self.observer.task_context(node),
+                desired_receiver,
+                Arc::downgrade(&state),
+            );
+            return TopicObservation { state, controls };
+        }
+        crate::runtime::spawn(run_connection(
+            self.observer,
             desired_receiver,
             Arc::downgrade(&state),
+            build,
         ));
         TopicObservation { state, controls }
     }
@@ -940,196 +965,11 @@ impl DesiredObservation {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct TopicGraphFingerprint {
-    publishers: Vec<TopicSchemaFingerprint>,
-    durability: QosDurability,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct SchemaServiceFingerprint {
-    service_name: String,
-    node_namespace: String,
-    node_name: String,
-    endpoint_id: usize,
-    type_info: TypeInfo,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct DynamicGraphFingerprint {
-    topic: TopicGraphFingerprint,
-    schema_services: Vec<SchemaServiceFingerprint>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 struct ObservationBuildKey {
     backend_generation: u64,
     resolved_topic: String,
     policy: ObservationPolicy,
     reconnect_revision: u64,
-}
-
-struct ResolvedObservationTarget {
-    identity: TargetIdentity,
-    resolved_topic: String,
-    build_key: ObservationBuildKey,
-    graph_fingerprint: TopicGraphFingerprint,
-}
-
-enum GraphChangeFilter<'a> {
-    Topic {
-        node: &'a Node,
-        resolved_topic: &'a str,
-        fingerprint: TopicGraphFingerprint,
-    },
-    Dynamic {
-        node: &'a Node,
-        resolved_topic: &'a str,
-        fingerprint: DynamicGraphFingerprint,
-    },
-}
-
-fn topic_graph_fingerprint_from_publishers(publishers: &[EndpointEntity]) -> TopicGraphFingerprint {
-    TopicGraphFingerprint {
-        publishers: topic_schema_fingerprints_from_publishers(publishers),
-        durability: inferred_durability(publishers.iter()),
-    }
-}
-
-fn topic_graph_fingerprint(node: &Node, resolved_topic: &str) -> TopicGraphFingerprint {
-    let graph = node.graph().lock();
-    let publishers = graph
-        .publishers_on(resolved_topic)
-        .cloned()
-        .collect::<Vec<_>>();
-    topic_graph_fingerprint_from_publishers(&publishers)
-}
-
-fn schema_service_name_for_publisher(publisher: &EndpointEntity) -> Option<String> {
-    qualify_service_name(
-        "~get_schema",
-        publisher.node.namespace.as_str(),
-        publisher.node.name.as_str(),
-    )
-    .ok()
-}
-
-fn dynamic_graph_fingerprint(node: &Node, resolved_topic: &str) -> DynamicGraphFingerprint {
-    let (publishers, mut schema_services) = {
-        let graph = node.graph().lock();
-        let publishers = graph
-            .publishers_on(resolved_topic)
-            .cloned()
-            .collect::<Vec<_>>();
-        let schema_service_names = publishers
-            .iter()
-            .filter_map(schema_service_name_for_publisher)
-            .collect::<BTreeSet<_>>();
-        let schema_services = if schema_service_names.is_empty() {
-            Vec::new()
-        } else {
-            graph
-                .services()
-                .filter(|endpoint| schema_service_names.contains(&endpoint.topic))
-                .map(|service| SchemaServiceFingerprint {
-                    service_name: service.topic.clone(),
-                    node_namespace: service.node.namespace.clone(),
-                    node_name: service.node.name.clone(),
-                    endpoint_id: service.id,
-                    type_info: service.type_info.clone(),
-                })
-                .collect::<Vec<_>>()
-        };
-        (publishers, schema_services)
-    };
-    let topic = topic_graph_fingerprint_from_publishers(&publishers);
-    schema_services.sort_by(|left, right| {
-        (
-            &left.service_name,
-            &left.node_namespace,
-            &left.node_name,
-            left.endpoint_id,
-            &left.type_info.name,
-            &left.type_info.hash.0,
-        )
-            .cmp(&(
-                &right.service_name,
-                &right.node_namespace,
-                &right.node_name,
-                right.endpoint_id,
-                &right.type_info.name,
-                &right.type_info.hash.0,
-            ))
-    });
-    schema_services.dedup();
-
-    DynamicGraphFingerprint {
-        topic,
-        schema_services,
-    }
-}
-
-fn topic_graph_fingerprint_changed(
-    node: &Node,
-    resolved_topic: &str,
-    current: &mut TopicGraphFingerprint,
-) -> bool {
-    let next = topic_graph_fingerprint(node, resolved_topic);
-    if next == *current {
-        return false;
-    }
-    *current = next;
-    true
-}
-
-fn topic_graph_fingerprint_changed_from(
-    node: &Node,
-    resolved_topic: &str,
-    previous: &TopicGraphFingerprint,
-) -> bool {
-    topic_graph_fingerprint(node, resolved_topic) != *previous
-}
-
-fn dynamic_graph_fingerprint_changed(
-    node: &Node,
-    resolved_topic: &str,
-    current: &mut DynamicGraphFingerprint,
-) -> bool {
-    let next = dynamic_graph_fingerprint(node, resolved_topic);
-    if next == *current {
-        return false;
-    }
-    *current = next;
-    true
-}
-
-fn dynamic_graph_fingerprint_changed_from(
-    node: &Node,
-    resolved_topic: &str,
-    previous: &DynamicGraphFingerprint,
-) -> bool {
-    dynamic_graph_fingerprint(node, resolved_topic) != *previous
-}
-
-fn preinstall_observing_graph_fingerprint(
-    graph_revisions: &mut ros_z::graph::GraphRevisionWatch,
-    node: &Node,
-    resolved_topic: &str,
-    build_fingerprint: &TopicGraphFingerprint,
-) -> Option<TopicGraphFingerprint> {
-    graph_revisions.mark_seen();
-    let current = topic_graph_fingerprint(node, resolved_topic);
-    (&current == build_fingerprint).then_some(current)
-}
-
-fn preinstall_dynamic_observing_graph_fingerprint(
-    graph_revisions: &mut ros_z::graph::GraphRevisionWatch,
-    node: &Node,
-    resolved_topic: &str,
-    build_fingerprint: &DynamicGraphFingerprint,
-) -> Option<TopicGraphFingerprint> {
-    graph_revisions.mark_seen();
-    let current = dynamic_graph_fingerprint(node, resolved_topic);
-    (&current == build_fingerprint).then_some(current.topic)
 }
 
 fn effective_identity(
@@ -1153,136 +993,6 @@ fn effective_identity(
     Ok(identity)
 }
 
-async fn build_typed_cache<T>(
-    node: Arc<Node>,
-    schema_discovery_timeout: Duration,
-    identity: TargetIdentity,
-    desired: DesiredObservation,
-    connection: Option<Connection>,
-) -> Result<CachedSubscription<T>>
-where
-    T: Message + Send + Sync + 'static,
-    T::Codec: Send + Sync,
-{
-    if let Some(connection) = &connection {
-        return crate::query::typed::typed_cache(
-            connection,
-            desired.topic,
-            &identity,
-            desired.policy,
-            desired.projection,
-        );
-    }
-    CachedSubscriptionBuilder::new(node, desired.topic.as_str())?
-        .target_identity(identity)
-        .schema_discovery_timeout(schema_discovery_timeout)
-        .policy(desired.policy)
-        .build_typed::<T>()
-        .await
-}
-
-async fn build_dynamic_cache(
-    node: Arc<Node>,
-    schema_discovery_timeout: Duration,
-    identity: TargetIdentity,
-    desired: DesiredObservation,
-    connection: Option<Connection>,
-) -> Result<CachedSubscription<DynamicPayload>> {
-    if let Some(connection) = &connection {
-        return crate::query::typed::dynamic_cache(
-            connection,
-            desired.topic,
-            &identity,
-            desired.policy,
-            desired.projection,
-        );
-    }
-    CachedSubscriptionBuilder::new(node, desired.topic.as_str())?
-        .target_identity(identity)
-        .schema_discovery_timeout(schema_discovery_timeout)
-        .policy(desired.policy)
-        .build_dynamic()
-        .await
-}
-
-enum BuildWait<T> {
-    Completed(Result<CachedSubscription<T>>),
-    RebuildRequested,
-    Closed,
-}
-
-async fn wait_for_build<T, F>(
-    build: F,
-    current_key: &ObservationBuildKey,
-    desired_receiver: &mut watch::Receiver<DesiredObservation>,
-    target_receiver: &mut watch::Receiver<InheritedTarget>,
-    graph_revisions: &mut ros_z::graph::GraphRevisionWatch,
-    graph_filter: Option<GraphChangeFilter<'_>>,
-) -> BuildWait<T>
-where
-    F: Future<Output = Result<CachedSubscription<T>>>,
-{
-    let mut graph_filter = graph_filter;
-    tokio::pin!(build);
-    loop {
-        tokio::select! {
-            result = &mut build => return BuildWait::Completed(result),
-            result = desired_receiver.changed() => {
-                match result {
-                    Ok(()) if current_build_key_changed(
-                        desired_receiver,
-                        target_receiver,
-                        current_key,
-                    ) => return BuildWait::RebuildRequested,
-                    Ok(()) => {}
-                    Err(_) => return BuildWait::Closed,
-                }
-            }
-            result = target_receiver.changed() => {
-                match result {
-                    Ok(()) if current_build_key_changed(
-                        desired_receiver,
-                        target_receiver,
-                        current_key,
-                    ) => return BuildWait::RebuildRequested,
-                    Ok(()) => {}
-                    Err(_) => return BuildWait::Closed,
-                }
-            }
-            revision = graph_revisions.changed(), if target_receiver.borrow().connection.is_none() => {
-                if revision.is_none() {
-                    return BuildWait::Closed;
-                }
-                if let Some(filter) = &mut graph_filter
-                    && graph_change_filter_changed(filter)
-                {
-                    return BuildWait::RebuildRequested;
-                }
-            }
-        }
-    }
-}
-
-fn build_inputs_changed(
-    desired_receiver: &mut watch::Receiver<DesiredObservation>,
-    target_receiver: &mut watch::Receiver<InheritedTarget>,
-    current_key: &ObservationBuildKey,
-) -> std::result::Result<bool, watch::error::RecvError> {
-    let desired_changed = desired_receiver.has_changed()?;
-    let target_changed = target_receiver.has_changed()?;
-    if !desired_changed && !target_changed {
-        return Ok(false);
-    }
-
-    Ok(current_build_key_changed_after_pending_update(
-        desired_receiver,
-        target_receiver,
-        desired_changed,
-        target_changed,
-        current_key,
-    ))
-}
-
 fn current_build_key_changed(
     desired_receiver: &watch::Receiver<DesiredObservation>,
     target_receiver: &watch::Receiver<InheritedTarget>,
@@ -1290,27 +1000,6 @@ fn current_build_key_changed(
 ) -> bool {
     observation_build_key(&target_receiver.borrow(), &desired_receiver.borrow())
         .is_none_or(|next_key| next_key != *current_key)
-}
-
-fn current_build_key_changed_after_pending_update(
-    desired_receiver: &mut watch::Receiver<DesiredObservation>,
-    target_receiver: &mut watch::Receiver<InheritedTarget>,
-    desired_changed: bool,
-    target_changed: bool,
-    current_key: &ObservationBuildKey,
-) -> bool {
-    let desired = if desired_changed {
-        desired_receiver.borrow_and_update().clone()
-    } else {
-        desired_receiver.borrow().clone()
-    };
-    let inherited = if target_changed {
-        target_receiver.borrow_and_update().clone()
-    } else {
-        target_receiver.borrow().clone()
-    };
-
-    observation_build_key(&inherited, &desired).is_none_or(|next_key| next_key != *current_key)
 }
 
 fn observation_build_key(
@@ -1327,370 +1016,6 @@ fn observation_build_key(
     })
 }
 
-async fn run_typed_observation<T>(
-    mut task: ObservationTaskContext,
-    mut desired_receiver: watch::Receiver<DesiredObservation>,
-    state: Weak<Mutex<TopicObservationState<T>>>,
-) where
-    T: Message + Send + Sync + 'static,
-    T::Codec: Send + Sync,
-{
-    loop {
-        task.graph_revisions.mark_seen();
-        let desired = desired_receiver.borrow_and_update().clone();
-        let inherited = task.target_receiver.borrow_and_update().clone();
-
-        if !set_rebuild_status(&state) {
-            return;
-        }
-
-        let target = match resolve_build_target(&task.node, &inherited, &desired) {
-            Ok(target) => target,
-            Err(Error::MissingTargetNodeName { .. }) => {
-                if !set_blocked_status(
-                    &state,
-                    TopicObservationBlockReason::MissingTargetNodeName {
-                        topic: desired.topic.as_str().to_string(),
-                    },
-                ) {
-                    return;
-                }
-                if !wait_for_blocked_signal(&mut desired_receiver, &mut task.target_receiver).await
-                {
-                    close_observation(&state);
-                    return;
-                }
-                continue;
-            }
-            Err(error) => {
-                if !set_retrying_status(&state, &error) {
-                    return;
-                }
-                if !wait_for_retry_signal(
-                    task.retry_delay,
-                    &mut desired_receiver,
-                    &mut task.target_receiver,
-                    &mut task.graph_revisions,
-                    None,
-                    None,
-                )
-                .await
-                {
-                    close_observation(&state);
-                    return;
-                }
-                continue;
-            }
-        };
-
-        let build = build_typed_cache::<T>(
-            Arc::clone(&task.node),
-            task.schema_discovery_timeout,
-            target.identity,
-            desired,
-            inherited.connection,
-        );
-        match wait_for_build(
-            build,
-            &target.build_key,
-            &mut desired_receiver,
-            &mut task.target_receiver,
-            &mut task.graph_revisions,
-            Some(GraphChangeFilter::Topic {
-                node: task.node.as_ref(),
-                resolved_topic: target.resolved_topic.as_str(),
-                fingerprint: target.graph_fingerprint.clone(),
-            }),
-        )
-        .await
-        {
-            BuildWait::Completed(Ok(built_cache)) => {
-                match build_inputs_changed(
-                    &mut desired_receiver,
-                    &mut task.target_receiver,
-                    &target.build_key,
-                ) {
-                    Ok(true) => continue,
-                    Ok(false) => {}
-                    Err(_) => {
-                        close_observation(&state);
-                        return;
-                    }
-                }
-                let Some(mut cache_updates) = subscribe_built_cache_updates(&built_cache) else {
-                    continue;
-                };
-                let fingerprint = if task.target_receiver.borrow().connection.is_some() {
-                    Some(target.graph_fingerprint.clone())
-                } else {
-                    preinstall_observing_graph_fingerprint(
-                        &mut task.graph_revisions,
-                        task.node.as_ref(),
-                        target.resolved_topic.as_str(),
-                        &target.graph_fingerprint,
-                    )
-                };
-                let Some(graph_fingerprint) = fingerprint else {
-                    continue;
-                };
-                if !install_cache(&state, built_cache, target.build_key.backend_generation) {
-                    return;
-                }
-                if !refresh_observing_status(&state) {
-                    return;
-                }
-
-                if !wait_for_observing_rebuild(
-                    &state,
-                    (
-                        task.node.as_ref(),
-                        target.resolved_topic.as_str(),
-                        target.build_key,
-                        graph_fingerprint,
-                    ),
-                    &mut desired_receiver,
-                    &mut task.target_receiver,
-                    &mut task.graph_revisions,
-                    &mut cache_updates,
-                )
-                .await
-                {
-                    close_observation(&state);
-                    return;
-                }
-            }
-            BuildWait::Completed(Err(error)) => {
-                if topic_graph_fingerprint_changed_from(
-                    task.node.as_ref(),
-                    target.resolved_topic.as_str(),
-                    &target.graph_fingerprint,
-                ) {
-                    continue;
-                }
-                if !set_retrying_status(&state, &error) {
-                    return;
-                }
-                let retry_build_key = target.build_key.clone();
-                if !wait_for_retry_signal(
-                    task.retry_delay,
-                    &mut desired_receiver,
-                    &mut task.target_receiver,
-                    &mut task.graph_revisions,
-                    Some(&retry_build_key),
-                    Some(GraphChangeFilter::Topic {
-                        node: task.node.as_ref(),
-                        resolved_topic: target.resolved_topic.as_str(),
-                        fingerprint: target.graph_fingerprint,
-                    }),
-                )
-                .await
-                {
-                    close_observation(&state);
-                    return;
-                }
-            }
-            BuildWait::RebuildRequested => continue,
-            BuildWait::Closed => {
-                close_observation(&state);
-                return;
-            }
-        }
-    }
-}
-
-async fn run_dynamic_observation(
-    mut task: ObservationTaskContext,
-    mut desired_receiver: watch::Receiver<DesiredObservation>,
-    state: Weak<Mutex<TopicObservationState<DynamicPayload>>>,
-) {
-    loop {
-        task.graph_revisions.mark_seen();
-        let desired = desired_receiver.borrow_and_update().clone();
-        let inherited = task.target_receiver.borrow_and_update().clone();
-
-        if !set_rebuild_status(&state) {
-            return;
-        }
-
-        let target = match resolve_build_target(&task.node, &inherited, &desired) {
-            Ok(target) => target,
-            Err(Error::MissingTargetNodeName { .. }) => {
-                if !set_blocked_status(
-                    &state,
-                    TopicObservationBlockReason::MissingTargetNodeName {
-                        topic: desired.topic.as_str().to_string(),
-                    },
-                ) {
-                    return;
-                }
-                if !wait_for_blocked_signal(&mut desired_receiver, &mut task.target_receiver).await
-                {
-                    close_observation(&state);
-                    return;
-                }
-                continue;
-            }
-            Err(error) => {
-                if !set_retrying_status(&state, &error) {
-                    return;
-                }
-                if !wait_for_retry_signal(
-                    task.retry_delay,
-                    &mut desired_receiver,
-                    &mut task.target_receiver,
-                    &mut task.graph_revisions,
-                    None,
-                    None,
-                )
-                .await
-                {
-                    close_observation(&state);
-                    return;
-                }
-                continue;
-            }
-        };
-
-        let dynamic_graph_fingerprint =
-            dynamic_graph_fingerprint(task.node.as_ref(), target.resolved_topic.as_str());
-
-        let build = build_dynamic_cache(
-            Arc::clone(&task.node),
-            task.schema_discovery_timeout,
-            target.identity,
-            desired,
-            inherited.connection,
-        );
-        match wait_for_build(
-            build,
-            &target.build_key,
-            &mut desired_receiver,
-            &mut task.target_receiver,
-            &mut task.graph_revisions,
-            Some(GraphChangeFilter::Dynamic {
-                node: task.node.as_ref(),
-                resolved_topic: target.resolved_topic.as_str(),
-                fingerprint: dynamic_graph_fingerprint.clone(),
-            }),
-        )
-        .await
-        {
-            BuildWait::Completed(Ok(built_cache)) => {
-                match build_inputs_changed(
-                    &mut desired_receiver,
-                    &mut task.target_receiver,
-                    &target.build_key,
-                ) {
-                    Ok(true) => continue,
-                    Ok(false) => {}
-                    Err(_) => {
-                        close_observation(&state);
-                        return;
-                    }
-                }
-                let Some(mut cache_updates) = subscribe_built_cache_updates(&built_cache) else {
-                    continue;
-                };
-                let fingerprint = if task.target_receiver.borrow().connection.is_some() {
-                    Some(target.graph_fingerprint.clone())
-                } else {
-                    preinstall_dynamic_observing_graph_fingerprint(
-                        &mut task.graph_revisions,
-                        task.node.as_ref(),
-                        target.resolved_topic.as_str(),
-                        &dynamic_graph_fingerprint,
-                    )
-                };
-                let Some(graph_fingerprint) = fingerprint else {
-                    continue;
-                };
-                if !install_cache(&state, built_cache, target.build_key.backend_generation) {
-                    return;
-                }
-                if !refresh_observing_status(&state) {
-                    return;
-                }
-
-                if !wait_for_observing_rebuild(
-                    &state,
-                    (
-                        task.node.as_ref(),
-                        target.resolved_topic.as_str(),
-                        target.build_key,
-                        graph_fingerprint,
-                    ),
-                    &mut desired_receiver,
-                    &mut task.target_receiver,
-                    &mut task.graph_revisions,
-                    &mut cache_updates,
-                )
-                .await
-                {
-                    close_observation(&state);
-                    return;
-                }
-            }
-            BuildWait::Completed(Err(error)) => {
-                if dynamic_graph_fingerprint_changed_from(
-                    task.node.as_ref(),
-                    target.resolved_topic.as_str(),
-                    &dynamic_graph_fingerprint,
-                ) {
-                    continue;
-                }
-                if !set_retrying_status(&state, &error) {
-                    return;
-                }
-                let retry_build_key = target.build_key.clone();
-                if !wait_for_retry_signal(
-                    task.retry_delay,
-                    &mut desired_receiver,
-                    &mut task.target_receiver,
-                    &mut task.graph_revisions,
-                    Some(&retry_build_key),
-                    Some(GraphChangeFilter::Dynamic {
-                        node: task.node.as_ref(),
-                        resolved_topic: target.resolved_topic.as_str(),
-                        fingerprint: dynamic_graph_fingerprint,
-                    }),
-                )
-                .await
-                {
-                    close_observation(&state);
-                    return;
-                }
-            }
-            BuildWait::RebuildRequested => continue,
-            BuildWait::Closed => {
-                close_observation(&state);
-                return;
-            }
-        }
-    }
-}
-
-fn resolve_build_target(
-    node: &Node,
-    inherited: &InheritedTarget,
-    desired: &DesiredObservation,
-) -> Result<ResolvedObservationTarget> {
-    let identity = effective_identity(&inherited.target_identity, desired)?;
-    let resolved_topic = desired.topic.resolve(&identity)?;
-    let build_key = ObservationBuildKey {
-        backend_generation: inherited.backend_generation,
-        resolved_topic: resolved_topic.clone(),
-        policy: desired.policy,
-        reconnect_revision: desired.reconnect_revision,
-    };
-    let graph_fingerprint = topic_graph_fingerprint(node, &resolved_topic);
-    Ok(ResolvedObservationTarget {
-        identity,
-        resolved_topic,
-        build_key,
-        graph_fingerprint,
-    })
-}
-
 async fn wait_for_blocked_signal(
     desired_receiver: &mut watch::Receiver<DesiredObservation>,
     target_receiver: &mut watch::Receiver<InheritedTarget>,
@@ -1701,90 +1026,86 @@ async fn wait_for_blocked_signal(
     }
 }
 
-async fn wait_for_retry_signal(
-    retry_delay: Duration,
-    desired_receiver: &mut watch::Receiver<DesiredObservation>,
-    target_receiver: &mut watch::Receiver<InheritedTarget>,
-    graph_revisions: &mut ros_z::graph::GraphRevisionWatch,
-    current_key: Option<&ObservationBuildKey>,
-    graph_filter: Option<GraphChangeFilter<'_>>,
-) -> bool {
-    let mut graph_filter = graph_filter;
-    let retry_sleep = tokio::time::sleep(retry_delay);
-    tokio::pin!(retry_sleep);
+async fn run_connection<T>(
+    observer: TopicObserver,
+    mut desired_rx: watch::Receiver<DesiredObservation>,
+    state: Weak<Mutex<TopicObservationState<T>>>,
+    build: CacheBuilder<T>,
+) {
+    let mut target_rx = observer.inner.target_sender.subscribe();
+    let retry = observer.inner.options.lock().retry_delay;
     loop {
-        tokio::select! {
-            _ = &mut retry_sleep => return true,
-            result = desired_receiver.changed() => {
-                match result {
-                    Ok(()) if retry_build_key_changed(
-                        desired_receiver,
-                        target_receiver,
-                        current_key,
-                    ) => return true,
-                    Ok(()) => {}
-                    Err(_) => return false,
-                }
+        let desired = desired_rx.borrow_and_update().clone();
+        let target = target_rx.borrow_and_update().clone();
+        if !set_rebuild_status(&state) {
+            return;
+        }
+        let Some(key) = observation_build_key(&target, &desired) else {
+            let reason = TopicObservationBlockReason::MissingTargetNodeName {
+                topic: desired.topic.as_str().into(),
+            };
+            if !set_blocked_status(&state, reason)
+                || !wait_for_blocked_signal(&mut desired_rx, &mut target_rx).await
+            {
+                break;
             }
-            result = target_receiver.changed() => {
-                match result {
-                    Ok(()) if retry_build_key_changed(
-                        desired_receiver,
-                        target_receiver,
-                        current_key,
-                    ) => return true,
-                    Ok(()) => {}
-                    Err(_) => return false,
+            continue;
+        };
+        let cache = effective_identity(&target.target_identity, &desired).and_then(|identity| {
+            build(
+                target
+                    .connection
+                    .as_ref()
+                    .expect("connection-backed observer"),
+                desired.topic,
+                &identity,
+                desired.policy,
+                desired.projection,
+            )
+        });
+        let cache = match cache {
+            Ok(cache) => cache,
+            Err(error) => {
+                if !set_retrying_status(&state, &error) {
+                    return;
                 }
+                tokio::select! {
+                    _ = crate::runtime::sleep(retry) => {},
+                    open = wait_for_blocked_signal(&mut desired_rx, &mut target_rx) => if !open { break },
+                }
+                continue;
             }
-            revision = graph_revisions.changed(), if target_receiver.borrow().connection.is_none() => {
-                if revision.is_none() {
-                    return false;
-                }
-                if let Some(filter) = &mut graph_filter
-                    && graph_change_filter_changed(filter)
-                {
-                    return true;
-                }
-            }
+        };
+        let Some(mut updates) = subscribe_built_cache_updates(&cache) else {
+            break;
+        };
+        if !install_cache(&state, cache, key.backend_generation)
+            || !refresh_observing_status(&state)
+            || !wait_for_cache_change(
+                &state,
+                key,
+                &mut desired_rx,
+                &mut target_rx,
+                &mut updates,
+                std::future::pending(),
+            )
+            .await
+        {
+            break;
         }
     }
+    close_observation(&state);
 }
 
-fn retry_build_key_changed(
-    desired_receiver: &watch::Receiver<DesiredObservation>,
-    target_receiver: &watch::Receiver<InheritedTarget>,
-    current_key: Option<&ObservationBuildKey>,
-) -> bool {
-    current_key.is_none_or(|current_key| {
-        current_build_key_changed(desired_receiver, target_receiver, current_key)
-    })
-}
-
-fn graph_change_filter_changed(filter: &mut GraphChangeFilter<'_>) -> bool {
-    match filter {
-        GraphChangeFilter::Topic {
-            node,
-            resolved_topic,
-            fingerprint,
-        } => topic_graph_fingerprint_changed(node, resolved_topic, fingerprint),
-        GraphChangeFilter::Dynamic {
-            node,
-            resolved_topic,
-            fingerprint,
-        } => dynamic_graph_fingerprint_changed(node, resolved_topic, fingerprint),
-    }
-}
-
-async fn wait_for_observing_rebuild<T>(
+async fn wait_for_cache_change<T>(
     state: &Weak<Mutex<TopicObservationState<T>>>,
-    graph_filter: (&Node, &str, ObservationBuildKey, TopicGraphFingerprint),
+    build_key: ObservationBuildKey,
     desired_receiver: &mut watch::Receiver<DesiredObservation>,
     target_receiver: &mut watch::Receiver<InheritedTarget>,
-    graph_revisions: &mut ros_z::graph::GraphRevisionWatch,
     cache_updates: &mut CachedSubscriptionUpdateReceiver,
+    graph_changed: impl Future<Output = Option<()>>,
 ) -> bool {
-    let (node, resolved_topic, build_key, mut graph_fingerprint) = graph_filter;
+    tokio::pin!(graph_changed);
     loop {
         let rebuild = tokio::select! {
             result = desired_receiver.changed() => {
@@ -1807,12 +1128,7 @@ async fn wait_for_observing_rebuild<T>(
                     Err(_) => return false,
                 }
             }
-            revision = graph_revisions.changed(), if target_receiver.borrow().connection.is_none() => {
-                if revision.is_none() {
-                    return false;
-                }
-                topic_graph_fingerprint_changed(node, resolved_topic, &mut graph_fingerprint)
-            }
+            revision = &mut graph_changed, if target_receiver.borrow().connection.is_none() => return revision.is_some(),
             update = cache_updates.recv() => {
                 match update {
                     Ok(CachedSubscriptionUpdate::DataChanged) => {

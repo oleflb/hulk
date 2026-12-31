@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>ROS-Z WebAssembly smoke test</title>
+<output id="result">Connecting…</output>
+<script type="module">
+    import init from "./pkg/ros-z-web-smoke.js";
+    init().catch((error) => {
+        document.getElementById("result").textContent = `FAIL: ${error}`;
+    });
+</script>
+</html>

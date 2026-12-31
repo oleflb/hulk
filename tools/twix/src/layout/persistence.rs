@@ -438,6 +438,21 @@ mod tests {
         assert!(validate_tree(&Tree::new(Id::unique("large-id"), root, tiles)).is_err());
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unavailable_panel_round_trips_without_becoming_a_picker_option() {
+        let backend = Arc::new(
+            RobotBackend::isolated_for_test(tokio::runtime::Handle::current(), "/".into())
+                .await
+                .unwrap(),
+        );
+        let saved = json!({"kind": "future-panel", "state": {"topics": ["a", "b"]}, "version": 2});
+        let panel = SelectablePanel::restore(&backend, &saved, &Context::default()).unwrap();
+        assert!(!crate::PanelKind::registered().contains(&panel.kind()));
+        assert_eq!(panel.save(), saved);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     #[tokio::test(flavor = "multi_thread")]
     async fn presets_render_round_trip_and_isolate_focus() {
         use eframe::egui::{CentralPanel, RawInput, Rect, vec2};

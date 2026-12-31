@@ -42,7 +42,7 @@ robotPkgs.mkShell {
   shellHook = ''
     # nix develop preserves inherited variables the SDK doesn't set itself.
     if [ "''${HULK_NATIVE_SHELL:-}" = 1 ]; then
-      unset HULK_NATIVE_SHELL CARGO_ENCODED_RUSTFLAGS NIX_CFLAGS_LINK ORT_SKIP_DOWNLOAD
+      unset HULK_NATIVE_SHELL CARGO_ENCODED_RUSTFLAGS CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS NIX_CFLAGS_LINK ORT_SKIP_DOWNLOAD
     fi
 
     if [ -n "''${HULK_ROBOT_BUILD_ROOT:-}" ]; then

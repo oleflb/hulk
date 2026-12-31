@@ -50,7 +50,11 @@ pub struct DynamicCdrCodec;
 
 impl DynamicCdrCodec {
     pub fn decode(bytes: &[u8], schema: &Schema) -> Result<DynamicPayload, DynamicError> {
+        #[cfg(not(target_arch = "wasm32"))]
         let value = super::serialization::deserialize_cdr_value(bytes, schema)?;
+        #[cfg(target_arch = "wasm32")]
+        let value =
+            super::serialization::deserialize_cdr_value_with_limits(bytes, schema, 65_536, 64)?;
         DynamicPayload::new(Arc::clone(schema), value)
     }
 

@@ -186,6 +186,7 @@ pub fn qualify_service_name(
     qualify_topic_name(service, namespace, node_name)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn qualify_remote_private_service_name(
     service_basename: &str,
     namespace: &str,

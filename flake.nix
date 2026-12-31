@@ -131,7 +131,11 @@
         native-sdk = (pkgs.mkShell.override { stdenv = nativeStdenv; }) {
           strictDeps = true;
           nativeBuildInputs = with pkgs; [
-            (rustToolchain.override { extensions = [ "clippy" "rustfmt" ]; })
+            (rustToolchain.override {
+              extensions = [ "clippy" "rustfmt" ];
+              targets = [ "wasm32-unknown-unknown" ];
+            })
+            trunk
             rust-analyzer
             cargo-nextest
             taplo
@@ -154,7 +158,7 @@
             NIX_NO_SELF_RPATH = "1";
             CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER = "${nativeStdenv.cc}/bin/cc";
             # Use the wrapper's mold, not rustc's bundled LLD or a distro linker from Cargo config.
-            CARGO_ENCODED_RUSTFLAGS = "-Clink-arg=-fuse-ld=mold";
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-Clink-arg=-fuse-ld=mold";
             ORT_LIB_PATH = "${pkgs.lib.getLib nativeOrt}/lib";
             ORT_PREFER_DYNAMIC_LINK = "1";
             LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath guiRuntimeLibraries;

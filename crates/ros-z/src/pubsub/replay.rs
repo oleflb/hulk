@@ -672,12 +672,7 @@ impl TransientLocalCache {
     }
 }
 
-pub(crate) fn transient_local_replay_key(
-    topic_key_expr: impl std::fmt::Display,
-    publisher_global_id: EndpointGlobalId,
-) -> String {
-    format!("{topic_key_expr}/__ros_z_transient_local/{publisher_global_id}")
-}
+pub(crate) use ros_z_protocol::format::transient_local_replay_key;
 
 pub(crate) fn transient_local_cache_capacity(
     qos: &ros_z_protocol::qos::QosProfile,

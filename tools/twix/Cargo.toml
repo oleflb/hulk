@@ -7,40 +7,51 @@ license.workspace = true
 homepage.workspace = true
 
 [dependencies]
-ball_filter = { workspace = true }
-behavior_node = { workspace = true }
+ball_filter.workspace = true
+behavior_node.workspace = true
 camera_lookup.workspace = true
-chrono = { workspace = true }
-clap = { workspace = true }
-color-eyre = { workspace = true }
-convert_case = { workspace = true }
-coordinate_systems = { workspace = true }
-dirs = { workspace = true }
-eframe = { workspace = true }
-egui_extras = { workspace = true }
-egui_material_icons = { workspace = true }
-egui_plot = { workspace = true }
-egui_tiles = { workspace = true }
-geometry = { workspace = true }
-hulk_widgets = { workspace = true }
-image = { workspace = true }
-kinematics = { workspace = true }
-linear_algebra = { workspace = true }
-log = { workspace = true }
-nalgebra = { workspace = true }
-projection = { workspace = true }
-repository = { workspace = true }
-ros-z = { workspace = true }
-ros-z-debug = { workspace = true }
-ros2 = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
-thiserror = { workspace = true }
-tokio = { workspace = true }
-tokio-util = { workspace = true }
-toml = { workspace = true }
+chrono.workspace = true
+color-eyre.workspace = true
+convert_case.workspace = true
+coordinate_systems.workspace = true
+egui_extras.workspace = true
+egui_material_icons.workspace = true
+egui_plot.workspace = true
+egui_tiles.workspace = true
+geometry.workspace = true
+hulk_widgets.workspace = true
+image.workspace = true
+kinematics.workspace = true
+linear_algebra.workspace = true
+log.workspace = true
+nalgebra.workspace = true
+projection.workspace = true
+ros-z.workspace = true
+ros-z-debug.workspace = true
+ros2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+twix_visualization.workspace = true
+types.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "persistence"] }
+tokio = { version = "1", features = ["sync", "macros", "rt"] }
+uuid = { workspace = true, features = ["js"] }
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["Storage", "Window"] }
+web-time = "1"
+gloo-timers = { version = "0.3", features = ["futures"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+clap.workspace = true
+dirs.workspace = true
+eframe.workspace = true
+repository.workspace = true
+tokio.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
-twix_visualization = { workspace = true }
-types = { workspace = true }
-uuid = { workspace = true }
-zenoh = { workspace = true }
+uuid.workspace = true
+zenoh.workspace = true

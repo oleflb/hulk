@@ -3,7 +3,12 @@ use std::{env, path::PathBuf};
 use bindgen::Builder;
 
 fn main() {
-    let bindings = Builder::default()
+    let mut builder = Builder::default();
+    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("wasm32") {
+        // Use Clang's built-in stdint.h instead of the host's glibc headers.
+        builder = builder.clang_arg("-ffreestanding");
+    }
+    let bindings = builder
         .header("headers/RoboCupGameControlData.hpp")
         .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
         .layout_tests(false)

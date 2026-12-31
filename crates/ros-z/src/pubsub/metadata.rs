@@ -1,11 +1,13 @@
 use std::{fmt::Display, ops::Deref};
 
-use zenoh::sample::Sample;
-
 use crate::attachment::{Attachment, EndpointGlobalId};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::error::{Error, Result};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::message::WireDecoder;
 use crate::time::Time;
+#[cfg(not(target_arch = "wasm32"))]
+use zenoh::sample::Sample;
 
 /// A deserialized message together with the transport and source timestamps seen
 /// by the receiver.
@@ -58,6 +60,7 @@ impl From<&Attachment> for PublicationId {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn publication_id_from_sample(sample: &Sample) -> Option<PublicationId> {
     Attachment::try_from(sample)
         .ok()
@@ -66,6 +69,7 @@ pub(super) fn publication_id_from_sample(sample: &Sample) -> Option<PublicationI
 }
 
 impl<T> Received<T> {
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn decode_sample<C>(sample: &Sample) -> Result<Self>
     where
         C: for<'a> WireDecoder<Input<'a> = &'a [u8], Output = T>,
@@ -77,6 +81,7 @@ impl<T> Received<T> {
     }
 
     /// Decode the required publication metadata without decoding the payload.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn try_from_sample(sample: &Sample, message: T) -> Result<Self> {
         let transport_time = sample
             .timestamp()
@@ -84,13 +89,21 @@ impl<T> Received<T> {
 
         let attachment = Attachment::try_from(sample)?;
 
-        Ok(Self {
+        Ok(Self::from_attachment(message, transport_time, attachment))
+    }
+
+    pub fn from_attachment(
+        message: T,
+        transport_time: Option<Time>,
+        attachment: Attachment,
+    ) -> Self {
+        Self {
             message,
             transport_time,
             source_time: attachment.source_time(),
             sequence_number: attachment.sequence_number,
             source_global_id: attachment.source_global_id,
-        })
+        }
     }
 
     pub fn message(&self) -> &T {

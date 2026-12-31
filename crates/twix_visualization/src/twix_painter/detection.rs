@@ -1,5 +1,5 @@
 use coordinate_systems::Pixel;
-use eframe::egui::{
+use egui::{
     Color32, CornerRadius, FontId, Mesh, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2, pos2, vec2,
 };
 use types::bounding_box::BoundingBox;

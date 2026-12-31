@@ -1,9 +1,19 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{Message, ServiceTypeInfo, entity::TypeInfo, message::Service};
-use ros_z_schema::ServiceDef;
+use ros_z_protocol::parameter::{
+    GET_VALUE_REQUEST_TYPE, GET_VALUE_RESPONSE_TYPE, GET_VALUE_SERVICE_TYPE,
+};
+pub use ros_z_protocol::parameter::{GetNodeParameterValueRequest, GetNodeParameterValueResponse};
+use ros_z_schema::{SchemaError, ServiceDef, TypeDef};
 
-use crate::parameter::{LayerPath, ParameterKey, snapshot::ParameterTimestamp};
+use crate::{
+    Message, ServiceTypeInfo,
+    entity::TypeInfo,
+    message::{SerdeCdrCodec, Service},
+    schema::{MessageSchema, SchemaBuilder},
+};
+
+use crate::parameter::{LayerPath, ParameterKey, ParameterTimestamp};
 
 pub type JsonPayload = String;
 
@@ -35,21 +45,39 @@ pub struct GetNodeParametersSnapshotResponse {
     pub layer_overlays_json: Vec<JsonPayload>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, ros_z::Message)]
-#[message(name = "ros_z_parameter::GetNodeParameterValueRequest")]
-pub struct GetNodeParameterValueRequest {
-    pub path: String,
+impl Message for GetNodeParameterValueRequest {
+    type Codec = SerdeCdrCodec<Self>;
+
+    fn type_name() -> String {
+        GET_VALUE_REQUEST_TYPE.to_owned()
+    }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, ros_z::Message)]
-#[message(name = "ros_z_parameter::GetNodeParameterValueResponse")]
-pub struct GetNodeParameterValueResponse {
-    pub success: bool,
-    pub message: String,
-    pub revision: u64,
-    pub path: String,
-    pub effective_source_layer: LayerPath,
-    pub value_json: JsonPayload,
+impl MessageSchema for GetNodeParameterValueRequest {
+    fn build_schema(builder: &mut SchemaBuilder) -> Result<TypeDef, SchemaError> {
+        builder.define_message_struct::<Self>(|fields| fields.field::<String>("path"))
+    }
+}
+
+impl Message for GetNodeParameterValueResponse {
+    type Codec = SerdeCdrCodec<Self>;
+
+    fn type_name() -> String {
+        GET_VALUE_RESPONSE_TYPE.to_owned()
+    }
+}
+
+impl MessageSchema for GetNodeParameterValueResponse {
+    fn build_schema(builder: &mut SchemaBuilder) -> Result<TypeDef, SchemaError> {
+        builder.define_message_struct::<Self>(|fields| {
+            fields.field::<bool>("success")?;
+            fields.field::<String>("message")?;
+            fields.field::<u64>("revision")?;
+            fields.field::<String>("path")?;
+            fields.field::<String>("effective_source_layer")?;
+            fields.field::<String>("value_json")
+        })
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ros_z::Message)]
@@ -159,7 +187,7 @@ pub struct NodeParameterEvent {
 }
 
 macro_rules! impl_service {
-    ($srv:ident, $req:ty, $res:ty, $name:literal) => {
+    ($srv:ident, $req:ty, $res:ty, $name:expr) => {
         pub struct $srv;
 
         impl Service for $srv {
@@ -189,7 +217,7 @@ impl_service!(
     GetNodeParameterValueSrv,
     GetNodeParameterValueRequest,
     GetNodeParameterValueResponse,
-    "ros_z_parameter::GetNodeParameterValue"
+    GET_VALUE_SERVICE_TYPE
 );
 impl_service!(
     GetNodeParameterTypeInfoSrv,

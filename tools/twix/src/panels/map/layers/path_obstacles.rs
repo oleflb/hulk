@@ -19,8 +19,6 @@ impl Layer<Ground> for PathObstacles {
     const NAME: &'static str = "Path Obstacles";
 
     fn new(backend: Arc<RobotBackend>) -> Self {
-        let _runtime_handle = backend.runtime_handle().enter();
-
         let blackboard = backend
             .observer()
             .observe_typed("behavior/blackboard")

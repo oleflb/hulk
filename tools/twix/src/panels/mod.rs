@@ -1,17 +1,12 @@
-mod audio;
-mod behavior_tree;
-mod image;
-mod map;
-mod parameter;
-mod plot;
-mod text;
-mod timeline;
+use crate::selectable_panel_macro::impl_selectable_panel;
 
-pub use audio::AudioPanel;
-pub use behavior_tree::BehaviorTreePanel;
-pub use image::ImagePanel;
-pub use map::MapPanel;
-pub use parameter::ParameterPanel;
-pub use plot::PlotPanel;
-pub use text::TextPanel;
-pub use timeline::TimelinePanel;
+impl_selectable_panel!(
+    text::TextPanel,
+    image::ImagePanel,
+    map::MapPanel,
+    parameter::ParameterPanel,
+    audio::AudioPanel,
+    behavior_tree::BehaviorTreePanel,
+    plot::PlotPanel,
+    timeline::TimelinePanel,
+);

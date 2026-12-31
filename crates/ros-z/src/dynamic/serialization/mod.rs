@@ -7,8 +7,8 @@ mod cdr;
 pub(crate) use cdr::deserialize_cdr_selection;
 
 pub use cdr::{
-    deserialize_cdr, deserialize_cdr_value, serialize_cdr, serialize_cdr_to_zbuf,
-    serialize_cdr_value,
+    deserialize_cdr, deserialize_cdr_value, deserialize_cdr_value_with_limits, serialize_cdr,
+    serialize_cdr_to_zbuf, serialize_cdr_value,
 };
 
 use zenoh_buffers::ZBuf;

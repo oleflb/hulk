@@ -31,6 +31,7 @@
 pub mod entity;
 pub mod error;
 pub mod format;
+pub mod parameter;
 pub mod qos;
 
 pub use entity::{

@@ -1,6 +1,7 @@
 pub mod keybind_plugin;
 pub mod keys;
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -50,6 +51,7 @@ pub enum Error {
     Parsing(#[from] toml::de::Error),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn config_path() -> PathBuf {
     let mut result = dirs::config_dir().unwrap();
     result.extend(["hulks", "twix-ros-z.toml"]);
@@ -64,20 +66,15 @@ pub struct Configuration {
 }
 
 impl Configuration {
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn load() -> Result<Self, Error> {
         Self::load_from_file(config_path())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn load_from_file(path: impl AsRef<Path>) -> Result<Self, Error> {
         match std::fs::read_to_string(&path) {
-            Ok(config_file) => {
-                let mut configuration: Value = toml::from_str(DEFAULT_CONFIG).unwrap();
-                let user_configuration: Value = toml::from_str(&config_file)?;
-
-                configuration.update(user_configuration);
-
-                Ok(configuration.try_into()?)
-            }
+            Ok(config_file) => Self::with_overrides(&config_file),
             Err(error) => {
                 log::info!(
                     "Could not load config file at {}: {error}",
@@ -88,11 +85,51 @@ impl Configuration {
             }
         }
     }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn load_from_storage(storage: Option<&dyn eframe::Storage>) -> Self {
+        let Some(config) = storage.and_then(|storage| storage.get_string("twix-ros-z.toml")) else {
+            return Self::default();
+        };
+        Self::with_overrides(&config).unwrap_or_else(|error| {
+            log::warn!("Ignoring invalid stored Twix configuration: {error}");
+            Self::default()
+        })
+    }
+
+    fn with_overrides(config: &str) -> Result<Self, Error> {
+        let mut configuration = defaults(cfg!(target_arch = "wasm32"));
+        configuration.update(toml::from_str(config)?);
+        Ok(configuration.try_into()?)
+    }
+}
+
+fn defaults(web: bool) -> Value {
+    let mut config: Value = toml::from_str(DEFAULT_CONFIG).unwrap();
+    if web {
+        // Browsers reserve command shortcuts for tabs, bookmarks, history and search.
+        let keys = config["keys"].as_table_mut().unwrap();
+        for (desktop, browser) in [
+            ("C-t", "s"),
+            ("C-T", "t"),
+            ("C-w", "w"),
+            ("C-d", "d"),
+            ("C-f", "g"),
+            ("C-h", "h"),
+            ("C-j", "j"),
+            ("C-k", "k"),
+            ("C-l", "l"),
+        ] {
+            let action = keys[desktop].clone();
+            keys.insert(browser.into(), action);
+        }
+    }
+    config
 }
 
 impl Default for Configuration {
     fn default() -> Self {
-        toml::from_str(DEFAULT_CONFIG).unwrap()
+        defaults(cfg!(target_arch = "wasm32")).try_into().unwrap()
     }
 }
 
@@ -125,7 +162,7 @@ impl Update for Value {
 #[cfg(test)]
 mod tests {
     use super::{
-        Configuration, DEFAULT_CONFIG, Update, config_path,
+        Configuration, DEFAULT_CONFIG, Update, defaults,
         keys::{KeybindAction, parse_shortcut},
     };
 
@@ -134,12 +171,31 @@ mod tests {
         toml::from_str::<Configuration>(DEFAULT_CONFIG).expect("failed to parse default.toml");
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn config_path_uses_ros_z_specific_file() {
         assert_eq!(
-            config_path().file_name().and_then(|name| name.to_str()),
+            super::config_path()
+                .file_name()
+                .and_then(|name| name.to_str()),
             Some("twix-ros-z.toml")
         );
+    }
+
+    #[test]
+    fn browser_shortcuts_keep_desktop_bindings_and_add_tab_aliases() {
+        let desktop: Configuration = defaults(false).try_into().unwrap();
+        let web: Configuration = defaults(true).try_into().unwrap();
+        for binding in desktop.keys.iter() {
+            assert!(web.keys.iter().any(|other| other == binding));
+        }
+        for key in ["s", "t", "w"] {
+            assert!(
+                web.keys
+                    .iter()
+                    .any(|(shortcut, _)| *shortcut == parse_shortcut(key).unwrap())
+            );
+        }
     }
 
     #[test]
@@ -239,18 +295,14 @@ mod tests {
 
     #[test]
     fn timeline_bindings_can_be_overridden_without_losing_other_defaults() {
-        let mut config: toml::Value = toml::from_str(DEFAULT_CONFIG).unwrap();
-        config.update(
-            toml::from_str(
-                r#"
+        let config = Configuration::with_overrides(
+            r#"
             [keys]
             Space = "no_op"
             p = "timeline_toggle_playback"
         "#,
-            )
-            .unwrap(),
-        );
-        let config: Configuration = config.try_into().unwrap();
+        )
+        .unwrap();
         for (key, action) in [
             ("Space", KeybindAction::NoOp),
             ("p", KeybindAction::TimelineTogglePlayback),

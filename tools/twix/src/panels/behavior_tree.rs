@@ -23,8 +23,7 @@ impl Panel for BehaviorTreePanel {
     const ICON: &'static str = egui_material_icons::icons::ICON_FAMILY_HISTORY.codepoint;
 
     fn new(context: PanelCreationContext<'_>) -> Self {
-        let runtime_handle = context.backend.runtime_handle().clone();
-        let _runtime_context = runtime_handle.enter();
+        let _runtime = context.backend.enter_runtime();
 
         let tree_layout = context
             .backend

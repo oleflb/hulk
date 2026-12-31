@@ -1,0 +1,31 @@
+[package]
+name = "twix-web"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Keep the experimental browser transport out of the desktop lockfile.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+twix = { path = ".." }
+tokio = { version = "1", features = ["sync"] }
+eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "glow"] }
+embassy-futures = "0.1.2"
+ros-z-protocol = { path = "../../../crates/ros-z-protocol" }
+ros-z-web = { path = "../../../crates/ros-z-web", features = ["debug"] }
+ros-z-debug = { path = "../../../crates/ros-z-debug" }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["HtmlCanvasElement"] }
+
+[patch.crates-io]
+# Keep deserialize_in_place behavior identical to the native workspace.
+serde = { git = "https://github.com/HULKs/serde.git", rev = "ef30eb8fdd0ee12e4e6f3f5615c6bb022e02d1b2" }
+serde_derive = { git = "https://github.com/HULKs/serde.git", rev = "ef30eb8fdd0ee12e4e6f3f5615c6bb022e02d1b2" }
+serde_core = { git = "https://github.com/HULKs/serde.git", rev = "ef30eb8fdd0ee12e4e6f3f5615c6bb022e02d1b2" }
+# The local zenoh-wasm checkout needs this browser WebSocket transport.
+yawc = { git = "https://github.com/infinitefield/yawc", rev = "b43b05d51e18345d228b72c4f12a93e2f51df9d8" }

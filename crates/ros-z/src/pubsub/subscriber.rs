@@ -36,26 +36,7 @@ pub(super) fn subscriber_queue_capacity(
     }
 }
 
-/// Controls how local subscriber queue overflow is reported.
-///
-/// This setting only affects reporting. It does not change advertised QoS,
-/// queue capacity, or the queue drop policy. When the local receive queue is
-/// full, the oldest queued sample is still dropped to make room for the newest
-/// sample.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
-)]
-pub enum QueueOverflowReporting {
-    /// Do not emit a log message when the local queue overflows.
-    ///
-    /// Dropped samples are still accounted internally.
-    Silent,
-    /// Emit a debug log message for each local queue overflow.
-    Debug,
-    /// Emit a warning log message for each local queue overflow. This is the default reporting mode.
-    #[default]
-    Warn,
-}
+pub(super) use super::QueueOverflowReporting;
 
 #[derive(Debug, Clone)]
 pub(crate) struct SubscriberOptions {

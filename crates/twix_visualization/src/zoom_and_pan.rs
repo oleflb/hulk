@@ -1,5 +1,5 @@
 use coordinate_systems::Screen;
-use eframe::egui::{PointerButton, Pos2, Response, Ui, pos2};
+use egui::{PointerButton, Pos2, Response, Ui, pos2};
 use linear_algebra::{IntoTransform, Transform, point};
 use nalgebra::{Similarity2, Translation2, vector};
 use serde::{Deserialize, Serialize};

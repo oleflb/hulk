@@ -48,10 +48,10 @@ where
     pub fn checkbox(&mut self, ui: &mut Ui) {
         let mut active = self.layer.is_some();
         if ui.checkbox(&mut active, T::NAME).changed() {
-            match self.layer.is_some() {
-                false => self.layer = Some(T::new(self.backend.clone())),
-                true => self.layer = None,
-            }
+            self.layer = active.then(|| {
+                let _runtime = self.backend.enter_runtime();
+                T::new(self.backend.clone())
+            });
         }
     }
 

@@ -124,7 +124,7 @@ impl ImagePanel {
                 images.latest(plan::cursor())
             };
             let connection = context.backend().query_connection();
-            let _runtime = context.backend().runtime_handle().enter();
+            let _runtime = context.backend().enter_runtime();
             let observation = primary
                 .attach(inputs)
                 .observe(connection.backend, connection.cursor)?;
@@ -411,18 +411,21 @@ fn format_image_time(time: Time) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(target_arch = "wasm32"))]
     use crate::backend::RobotBackend;
+    #[cfg(not(target_arch = "wasm32"))]
     use eframe::egui::Color32;
     use ros_z::{message::WireEncoder, time::Time};
     use ros_z_debug::query::{RawRecord, TopicInfo};
+    use std::sync::Arc;
+    #[cfg(not(target_arch = "wasm32"))]
     use std::{
-        sync::{
-            Arc,
-            atomic::{AtomicBool, AtomicU64, Ordering},
-        },
+        sync::atomic::{AtomicBool, AtomicU64, Ordering},
         time::Duration,
     };
+    #[cfg(not(target_arch = "wasm32"))]
     use tokio::runtime::Handle;
+    #[cfg(not(target_arch = "wasm32"))]
     use types::{
         object_detection::{Object, RobocupObjectLabel},
         time_wrapper::TimeWrapper,
@@ -453,6 +456,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn nv12_image_uses_publication_source_time() {
         let namespace = format!("/nv12_{}", Uuid::new_v4().simple());
@@ -551,6 +555,7 @@ mod tests {
         image
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn legacy_detection_schema_does_not_hold_back_live_images() {
         let namespace = format!("/wrong_overlay_{}", Uuid::new_v4().simple());
@@ -629,6 +634,7 @@ mod tests {
         .unwrap();
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn sustained_live_plan_presents_matching_overlays_without_cursor_chasing() {
         let namespace = format!("/plan_image_{}", Uuid::new_v4().simple());

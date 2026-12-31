@@ -4,7 +4,15 @@ use core::{fmt::Display, ops::Deref};
 pub use ros_z_schema::SchemaHash;
 use serde::{Deserialize, Serialize};
 use std::string::String;
-use zenoh::{key_expr::KeyExpr, session::ZenohId};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use zenoh::session::ZenohId;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use zenoh_protocol::core::ZenohIdProto as ZenohId;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) type ProtocolKeyExpr = zenoh::key_expr::KeyExpr<'static>;
+#[cfg(target_arch = "wasm32")]
+pub(crate) type ProtocolKeyExpr = zenoh_keyexpr::OwnedKeyExpr;
 
 use crate::qos::{QosDecodeError, QosProfile};
 
@@ -13,16 +21,16 @@ pub const EMPTY_PLACEHOLDER: &str = "%";
 
 /// Liveliness key expression wrapper.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct LivelinessKE(pub KeyExpr<'static>);
+pub struct LivelinessKE(pub ProtocolKeyExpr);
 
 impl LivelinessKE {
-    pub fn new(ke: KeyExpr<'static>) -> Self {
+    pub fn new(ke: ProtocolKeyExpr) -> Self {
         Self(ke)
     }
 }
 
 impl Deref for LivelinessKE {
-    type Target = KeyExpr<'static>;
+    type Target = ProtocolKeyExpr;
     fn deref(&self) -> &Self::Target {
         &self.0
     }
@@ -30,16 +38,16 @@ impl Deref for LivelinessKE {
 
 /// Topic key expression wrapper.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct TopicKE(KeyExpr<'static>);
+pub struct TopicKE(ProtocolKeyExpr);
 
 impl TopicKE {
-    pub fn new(ke: KeyExpr<'static>) -> Self {
+    pub fn new(ke: ProtocolKeyExpr) -> Self {
         Self(ke)
     }
 }
 
 impl Deref for TopicKE {
-    type Target = KeyExpr<'static>;
+    type Target = ProtocolKeyExpr;
     fn deref(&self) -> &Self::Target {
         &self.0
     }

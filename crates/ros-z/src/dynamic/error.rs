@@ -1,5 +1,10 @@
 //! Error types for dynamic message handling.
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::error::BoxError;
+#[cfg(target_arch = "wasm32")]
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
 /// Errors that can occur during dynamic message, schema, and discovery operations.
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
@@ -57,7 +62,7 @@ pub enum DynamicError {
     Runtime {
         operation: &'static str,
         #[source]
-        source: crate::error::BoxError,
+        source: BoxError,
     },
 
     /// CDR serialization error.
@@ -79,7 +84,7 @@ pub enum DynamicError {
     SchemaLoadError {
         package: String,
         #[source]
-        source: crate::error::BoxError,
+        source: BoxError,
     },
 
     /// Schema registry lock was poisoned.
@@ -99,6 +104,7 @@ pub enum DynamicError {
     },
 
     /// Schema service call failed.
+    #[cfg(not(target_arch = "wasm32"))]
     #[error("schema service failed for node '{node}' on service '{service}': {source}")]
     SchemaService {
         node: String,
@@ -134,7 +140,7 @@ pub enum DynamicError {
         topic: String,
         candidates: Vec<String>,
         #[source]
-        source: Option<crate::error::BoxError>,
+        source: Option<BoxError>,
     },
 
     /// Active publishers advertise incompatible type metadata for one topic.
@@ -158,10 +164,12 @@ impl DynamicError {
         Self::Schema { operation, source }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn name(operation: &'static str, source: crate::topic_name::TopicNameError) -> Self {
         Self::Name { operation, source }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn runtime(
         operation: &'static str,
         source: impl std::error::Error + Send + Sync + 'static,
@@ -176,6 +184,7 @@ impl DynamicError {
         Self::Deserialization { source }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn schema_service(
         node: impl Into<String>,
         service: impl Into<String>,

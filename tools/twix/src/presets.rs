@@ -1,13 +1,25 @@
-use std::{
-    fs,
-    io::Write,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
+use std::{fs, io::Write};
 
+#[cfg(not(target_arch = "wasm32"))]
+use color_eyre::eyre::WrapErr as _;
 use color_eyre::{
     Result,
-    eyre::{ContextCompat as _, WrapErr as _, ensure},
+    eyre::{ContextCompat as _, ensure},
 };
+
+#[cfg(target_arch = "wasm32")]
+mod browser;
+#[cfg(target_arch = "wasm32")]
+pub use browser::*;
+#[cfg(not(target_arch = "wasm32"))]
+pub use std::fs::{read_to_string as load, remove_file as remove};
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn exists(path: &Path) -> bool {
+    path.exists()
+}
 
 use crate::layout::TwixLayout;
 
@@ -17,12 +29,14 @@ pub const PROVIDED: &[(&str, &str)] = &[
     ("Parameters", include_str!("../presets/Parameters.json")),
 ];
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn directory() -> Result<PathBuf> {
     Ok(dirs::config_dir()
         .wrap_err("configuration directory unavailable")?
         .join("hulks/twix-ros-z/presets"))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn list(directory: &Path) -> Result<Vec<PathBuf>> {
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
@@ -55,6 +69,7 @@ pub fn path(directory: &Path, name: &str) -> Result<PathBuf> {
     Ok(directory.join(format!("{name}.json")))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn save(path: &Path, serialized: &str) -> Result<()> {
     TwixLayout::validate(serialized)?;
     let directory = path.parent().wrap_err("preset has no parent directory")?;
@@ -72,7 +87,7 @@ pub fn save(path: &Path, serialized: &str) -> Result<()> {
     result.wrap_err_with(|| format!("failed to save {}", path.display()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
 

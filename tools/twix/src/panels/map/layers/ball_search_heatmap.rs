@@ -17,8 +17,6 @@ impl Layer<Field> for BallSearchHeatmap {
     const NAME: &'static str = "Ball Search Heatmap";
 
     fn new(backend: Arc<RobotBackend>) -> Self {
-        let _runtime_handle = backend.runtime_handle().enter();
-
         let ball_search_heatmap = backend
             .observer()
             .observe_typed("ball_search_heatmap")
@@ -79,7 +77,7 @@ impl Layer<Field> for BallSearchHeatmap {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use eframe::egui::{self, Rect, pos2};

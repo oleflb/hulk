@@ -41,6 +41,7 @@ pub enum Error {
     #[error("invalid retention policy: {0}")]
     InvalidRetention(String),
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[error(transparent)]
     RosZ(#[from] ros_z::Error),
 }

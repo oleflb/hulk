@@ -10,9 +10,9 @@ use futures_util::{
     stream::{self, BoxStream, SelectAll},
 };
 use parking_lot::Mutex;
-use ros_z::{
-    EndpointGlobalId, TypeInfo, dynamic::Schema, node::Node, pubsub::Received, time::Time,
-};
+#[cfg(not(target_arch = "wasm32"))]
+use ros_z::{EndpointGlobalId, node::Node};
+use ros_z::{TypeInfo, dynamic::Schema, entity::EndpointEntity, pubsub::Received, time::Time};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -22,10 +22,9 @@ use super::{
     plan::{Evaluation, QueryPlan, SourceState, SourceView, State, TimeIndex, TopicSource},
     query_error,
 };
-use crate::{
-    ObservationPolicy, Result, RetentionPolicy, builder::subscriber_qos,
-    observation::format_error_chain,
-};
+use crate::{ObservationPolicy, Result, RetentionPolicy};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::{builder::subscriber_qos, observation::format_error_chain};
 
 #[derive(Clone, Copy)]
 /// Per-feed retained-payload budgets, keyed by topic and subscription policy.
@@ -225,7 +224,7 @@ impl Feed {
             let projection = projection.clone();
             let weak = Arc::downgrade(self);
             let changed = self.changed.clone();
-            tokio::task::spawn_blocking(move || {
+            crate::runtime::spawn_blocking(move || {
                 let mut indexed = Vec::with_capacity(records.len());
                 let mut issue = None;
                 for mut record in records {
@@ -286,7 +285,9 @@ fn project_record(
 
 #[derive(Clone)]
 pub struct Live {
-    node: Arc<Node>,
+    namespace: String,
+    now: Arc<dyn Fn() -> Time + Send + Sync>,
+    start: Arc<dyn Fn(LiveFeed) + Send + Sync>,
     retention: LiveRetention,
     feeds: Arc<Mutex<FeedRegistry>>,
     topics: TopicList,
@@ -296,30 +297,128 @@ type FeedRegistry = HashMap<(String, ObservationPolicy), Weak<Feed>>;
 type FeedUpdates = SelectAll<BoxStream<'static, ()>>;
 type LiveRecords = Arc<Vec<Arc<RawRecord>>>;
 
-fn advertised_topics(node: &Node) -> Vec<TopicInfo> {
-    let mut topics: Vec<_> = node
-        .graph()
-        .lock()
-        .publishers()
-        .map(|publisher| TopicInfo {
-            name: publisher.topic.clone(),
-            type_info: publisher.type_info.clone(),
-            schema: None,
-            error: None,
-        })
-        .collect();
-    topics.sort_by(|a, b| {
-        (&a.name, &a.type_info.name, a.type_info.hash.0).cmp(&(
-            &b.name,
-            &b.type_info.name,
-            b.type_info.hash.0,
-        ))
-    });
-    topics.dedup_by(|a, b| a.name == b.name && a.type_info == b.type_info);
-    topics
+/// A producer has only a weak reference: the last observation owns the feed.
+#[derive(Clone)]
+pub struct LiveFeed {
+    pub topic: String,
+    pub policy: ObservationPolicy,
+    feed: Weak<Feed>,
+    cancel: CancellationToken,
+    retention: LiveRetention,
+}
+
+impl LiveFeed {
+    pub async fn cancelled(&self) {
+        self.cancel.cancelled().await;
+    }
+
+    fn update(&self, change: impl FnOnce(&mut FeedState)) {
+        if let Some(feed) = self.feed.upgrade() {
+            change(&mut feed.state.lock());
+            feed.changed
+                .send_modify(|revision| *revision = revision.wrapping_add(1));
+        }
+    }
+
+    /// Begin a new publisher generation. No records cross this boundary.
+    pub fn reset(&self, publisher_type: Option<TypeInfo>) {
+        self.update(|state| {
+            state.info = publisher_type.map(|type_info| TopicInfo {
+                name: self.topic.clone(),
+                type_info,
+                schema: None,
+                error: None,
+            });
+            state.records.clear();
+            state.bytes = 0;
+            state.error = None;
+            state.limited = false;
+            for (projection, index) in &mut state.indexes {
+                *index = Index::new(index.users, None, *projection != TimeProjection::SourceTime);
+            }
+        });
+    }
+
+    pub fn ingest(&self, sample: Received<Arc<[u8]>>) {
+        self.update(|state| state.ingest(sample, self.retention));
+    }
+
+    /// Late-join replies can overlap samples already delivered by the live subscriber.
+    pub fn ingest_retained(&self, sample: Received<Arc<[u8]>>) {
+        self.update(|state| {
+            let id = (sample.source_global_id.into_bytes(), sample.sequence_number);
+            if !state
+                .records
+                .iter()
+                .any(|record| record.publication == Some(id))
+            {
+                state.ingest(sample, self.retention);
+            }
+        });
+    }
+
+    pub fn report_error(&self, error: String) {
+        self.update(|state| state.error = Some(error));
+    }
+
+    /// Schema discovery runs alongside ingestion, so typed source-time reads
+    /// never have to wait for a schema service.
+    pub fn set_schema(&self, result: std::result::Result<Schema, String>) {
+        let Some(feed) = self.feed.upgrade() else {
+            return;
+        };
+        let mut state = feed.state.lock();
+        let Some(info) = &mut state.info else { return };
+        match result {
+            Ok(schema) => {
+                info.schema = Some(schema);
+                info.error = None;
+            }
+            Err(error) => info.error = Some(error),
+        }
+        let projections: Vec<_> = state
+            .indexes
+            .iter()
+            .filter(|(projection, _)| **projection != TimeProjection::SourceTime)
+            .map(|(projection, index)| (projection.clone(), index.users))
+            .collect();
+        for (projection, users) in projections {
+            feed.build_index(&mut state, &projection, users);
+        }
+        drop(state);
+        feed.changed
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+}
+
+impl TopicSnapshot {
+    /// Keep one entry per topic and type, including conflicts.
+    pub fn from_publishers<'a>(publishers: impl Iterator<Item = &'a EndpointEntity>) -> Self {
+        let mut topics: Vec<_> = publishers
+            .map(|publisher| TopicInfo {
+                name: publisher.topic.clone(),
+                type_info: publisher.type_info.clone(),
+                schema: None,
+                error: None,
+            })
+            .collect();
+        topics.sort_by(|a, b| {
+            (&a.name, &a.type_info.name, a.type_info.hash.0).cmp(&(
+                &b.name,
+                &b.type_info.name,
+                b.type_info.hash.0,
+            ))
+        });
+        topics.dedup_by(|a, b| a.name == b.name && a.type_info == b.type_info);
+        Self {
+            topics,
+            ..Self::default()
+        }
+    }
 }
 
 impl Live {
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new(node: Arc<Node>, retention: LiveRetention) -> Self {
         let (sender, receiver) = watch::channel(Arc::new(TopicSnapshot {
             loading: true,
@@ -330,22 +429,42 @@ impl Live {
             let mut revisions = discovery_node.graph().watch_revisions();
             loop {
                 revisions.mark_seen();
-                sender.send_replace(Arc::new(TopicSnapshot {
-                    topics: advertised_topics(&discovery_node),
-                    loading: false,
-                    error: None,
-                }));
+                let catalog =
+                    TopicSnapshot::from_publishers(discovery_node.graph().lock().publishers());
+                sender.send_replace(Arc::new(catalog));
                 tokio::select! {
                     _ = sender.closed() => return,
                     revision = revisions.changed() => if revision.is_none() { return; },
                 }
             }
         });
+        let clock = node.clock().clone();
+        Self::from_source(
+            node.namespace().to_owned(),
+            TopicList(receiver),
+            retention,
+            move || clock.now(),
+            move |feed| {
+                tokio::spawn(receive(Arc::clone(&node), feed));
+            },
+        )
+    }
+
+    /// `start` schedules ingestion without blocking the query or owning the session.
+    pub fn from_source(
+        namespace: String,
+        topics: TopicList,
+        retention: LiveRetention,
+        now: impl Fn() -> Time + Send + Sync + 'static,
+        start: impl Fn(LiveFeed) + Send + Sync + 'static,
+    ) -> Self {
         Self {
-            node,
+            namespace,
+            now: Arc::new(now),
+            start: Arc::new(start),
             retention,
             feeds: Arc::new(Mutex::new(HashMap::new())),
-            topics: TopicList(receiver),
+            topics,
         }
     }
 
@@ -365,15 +484,13 @@ impl Live {
                 cancel: CancellationToken::new(),
             });
             feeds.insert(key, Arc::downgrade(&feed));
-            tokio::spawn(receive(
-                Arc::clone(&self.node),
-                source.topic.clone(),
-                Arc::downgrade(&feed),
-                feed.cancel.clone(),
-                feed.changed.clone(),
-                self.retention,
+            (self.start)(LiveFeed {
+                topic: source.topic.clone(),
+                feed: Arc::downgrade(&feed),
+                cancel: feed.cancel.clone(),
+                retention: self.retention,
                 policy,
-            ));
+            });
             feed
         });
         drop(feeds);
@@ -387,7 +504,7 @@ impl Backend for Live {
     }
 
     fn observe(&self, cursor: CursorHandle, mut plan: QueryPlan) -> Result<PlanObservation> {
-        plan.resolve_topics(self.node.namespace())?;
+        plan.resolve_topics(&self.namespace)?;
         let query = Arc::new(LiveQuery {
             live: self.clone(),
             sources: plan.sources()?,
@@ -403,7 +520,7 @@ impl Backend for Live {
         let reader = Arc::clone(&query);
         let observation = PlanObservation::new(cursor, move || reader.snapshot(), updates);
         let cancel = observation.cancellation_token();
-        tokio::spawn(query.run(sender, changes, cancel));
+        crate::runtime::spawn(query.run(sender, changes, cancel));
         Ok(observation)
     }
 }
@@ -455,7 +572,7 @@ impl LiveQuery {
     fn snapshot(&self) -> Arc<PlanSnapshot> {
         let position = self.cursor.position();
         let time = match position.cursor {
-            Cursor::Live => self.live.node.clock().now(),
+            Cursor::Live => (self.live.now)(),
             Cursor::At(time) => time,
         };
         let catalog = self.live.topics.snapshot();
@@ -522,8 +639,8 @@ impl LiveQuery {
                 _ = cancel.cancelled() => break,
                 changed = positions.changed() => if changed.is_err() { break; },
                 _ = changes.next(), if !changes.is_empty() => {},
-                _ = catalogs.changed() => {},
-                _ = tokio::time::sleep(Duration::from_millis(20)), if self.cursor.position().cursor == Cursor::Live => {},
+                changed = catalogs.changed() => if changed.is_err() { break; },
+                _ = crate::runtime::sleep(Duration::from_millis(20)), if self.cursor.position().cursor == Cursor::Live => {},
             }
         }
     }
@@ -606,40 +723,26 @@ impl TimeIndex for Vec<Arc<RawRecord>> {
     }
 }
 
-async fn receive(
-    node: Arc<Node>,
-    topic: String,
-    feed: Weak<Feed>,
-    cancel: CancellationToken,
-    changed: watch::Sender<u64>,
-    retention: LiveRetention,
-    policy: ObservationPolicy,
-) {
+#[cfg(not(target_arch = "wasm32"))]
+async fn receive(node: Arc<Node>, feed: LiveFeed) {
     loop {
         let result = tokio::select! {
-            _ = cancel.cancelled() => return,
-            result = receive_connection(&node, &topic, &feed, &changed, retention, policy) => result,
+            _ = feed.cancelled() => return,
+            result = receive_connection(&node, &feed) => result,
         };
-        if let Some(feed) = feed.upgrade() {
-            feed.state.lock().error = Some(
-                result
-                    .err()
-                    .map_or_else(|| "publisher changed".into(), |e| format_error_chain(&e)),
-            );
-        }
-        changed.send_modify(|revision| *revision = revision.wrapping_add(1));
-        tokio::select! { _ = cancel.cancelled() => return, _ = tokio::time::sleep(Duration::from_secs(1)) => {} }
+        feed.report_error(
+            result
+                .err()
+                .map_or_else(|| "publisher changed".into(), |e| format_error_chain(&e)),
+        );
+        tokio::select! { _ = feed.cancelled() => return, _ = tokio::time::sleep(Duration::from_secs(1)) => {} }
     }
 }
 
-async fn receive_connection(
-    node: &Node,
-    topic: &str,
-    feed: &Weak<Feed>,
-    changed: &watch::Sender<u64>,
-    retention: LiveRetention,
-    policy: ObservationPolicy,
-) -> Result<()> {
+#[cfg(not(target_arch = "wasm32"))]
+async fn receive_connection(node: &Node, feed: &LiveFeed) -> Result<()> {
+    let topic = feed.topic.as_str();
+    let policy = feed.policy;
     let mut revisions = node.graph().watch_revisions();
     revisions.mark_seen();
     let publishers = || {
@@ -670,25 +773,9 @@ async fn receive_connection(
     if publishers() != fingerprint {
         return Ok(());
     }
-    if let Some(feed) = feed.upgrade() {
-        let mut state = feed.state.lock();
-        state.info = Some(TopicInfo {
-            name: topic.into(),
-            type_info: type_info.clone(),
-            schema: None,
-            error: None,
-        });
-        state.records.clear();
-        state.bytes = 0;
-        state.error = None;
-        state.limited = false;
-        for (projection, index) in &mut state.indexes {
-            *index = Index::new(index.users, None, *projection != TimeProjection::SourceTime);
-        }
-    }
-    changed.send_modify(|revision| *revision = revision.wrapping_add(1));
+    feed.reset(Some(type_info.clone()));
     // Schema discovery enriches raw feeds; source-time subscriptions never wait for it.
-    let discovery = discover_schema(node, topic, feed, changed, type_info);
+    let discovery = discover_schema(node, topic, feed, type_info);
     tokio::pin!(discovery);
     let mut discovering = true;
     loop {
@@ -697,58 +784,29 @@ async fn receive_connection(
             _ = &mut discovery, if discovering => { discovering = false; continue; },
             revision = revisions.changed() => { if revision.is_none() || publishers() != fingerprint { return Ok(()); } continue; }
         };
-        let Some(feed) = feed.upgrade() else {
-            return Ok(());
-        };
         match Received::try_from_sample(&sample, sample.payload().to_bytes().as_ref().into()) {
-            Ok(sample) => feed.state.lock().ingest(sample, retention),
-            Err(error) => feed.state.lock().error = Some(format_error_chain(&error)),
+            Ok(sample) => feed.ingest(sample),
+            Err(error) => feed.report_error(format_error_chain(&error)),
         }
-        changed.send_modify(|revision| *revision = revision.wrapping_add(1));
         // A continuously ready raw queue must not monopolize a runtime worker.
         tokio::task::yield_now().await;
     }
 }
 
-async fn discover_schema(
-    node: &Node,
-    topic: &str,
-    feed: &Weak<Feed>,
-    changed: &watch::Sender<u64>,
-    type_info: &TypeInfo,
-) {
+#[cfg(not(target_arch = "wasm32"))]
+async fn discover_schema(node: &Node, topic: &str, feed: &LiveFeed, type_info: &TypeInfo) {
     loop {
         let result = node
             .discover_topic_schema(topic, Duration::from_secs(3))
             .await;
-        {
-            let Some(feed) = feed.upgrade() else { return };
-            let mut state = feed.state.lock();
-            let Some(info) = &mut state.info else { return };
-            if &info.type_info != type_info {
+        match result {
+            Ok(discovered) => {
+                if discovered.type_info() == *type_info {
+                    feed.set_schema(Ok(discovered.schema));
+                }
                 return;
             }
-            match &result {
-                Ok(discovered) if discovered.type_info() == *type_info => {
-                    info.schema = Some(discovered.schema.clone());
-                    info.error = None;
-                }
-                Ok(_) => return,
-                Err(error) => info.error = Some(format_error_chain(error)),
-            }
-            let projections: Vec<_> = state
-                .indexes
-                .iter()
-                .filter(|(projection, _)| **projection != TimeProjection::SourceTime)
-                .map(|(projection, index)| (projection.clone(), index.users))
-                .collect();
-            for (projection, users) in projections {
-                feed.build_index(&mut state, &projection, users);
-            }
-        }
-        changed.send_modify(|revision| *revision = revision.wrapping_add(1));
-        if result.is_ok() {
-            return;
+            Err(error) => feed.set_schema(Err(format_error_chain(&error))),
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
@@ -760,6 +818,76 @@ mod tests {
     use crate::query::TimeEncoding;
     use ros_z::{Message, message::WireEncoder};
     use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn connection_observer_follows_catalog_and_releases_old_feeds_without_a_node() {
+        use crate::{TopicObserver, TopicObserverOptions, query::Connection};
+        use tokio::time::timeout;
+
+        let topic = |name: &str| TopicInfo {
+            name: name.into(),
+            type_info: String::type_info(),
+            schema: None,
+            error: None,
+        };
+        let catalog = Arc::new(TopicSnapshot {
+            topics: vec![topic("/a/value"), topic("/b/value")],
+            ..Default::default()
+        });
+        let (sender, list) = watch::channel(catalog.clone());
+        let (start, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let live = Live::from_source(
+            "/".into(),
+            TopicList::new(list),
+            LiveRetention::default(),
+            || Time::from_nanos(10),
+            move |feed| start.send(feed).unwrap(),
+        );
+        let observer = TopicObserver::from_connection(
+            Connection {
+                backend: Arc::new(live),
+                cursor: CursorHandle::new(Cursor::Live),
+            },
+            TopicObserverOptions::with_namespace("/a").unwrap(),
+        );
+        let observation = observer.observe_typed::<String>("value").unwrap().spawn();
+        let mut updates = observation.subscribe_updates().unwrap();
+        timeout(Duration::from_secs(3), async {
+            let first = requests.recv().await.unwrap();
+            assert_eq!(first.topic, "/a/value");
+            first.reset(Some(String::type_info()));
+            let sample: Received<Arc<[u8]>> = Received {
+                source_time: Time::from_nanos(5),
+                transport_time: None,
+                sequence_number: 7,
+                source_global_id: [8; 16].into(),
+                message: <String as Message>::Codec::serialize(&"hello".to_owned())
+                    .unwrap()
+                    .into(),
+            };
+            first.ingest(sample.clone());
+            first.ingest_retained(sample);
+            assert_eq!(first.feed.upgrade().unwrap().state.lock().records.len(), 1);
+            while observation.latest().is_none() {
+                updates.recv().await.unwrap();
+            }
+            assert_eq!(observation.latest().unwrap().value, "hello");
+            observer.set_namespace("/b").unwrap();
+            first.cancelled().await;
+            let second = requests.recv().await.unwrap();
+            assert_eq!(second.topic, "/b/value");
+            assert!(observation.latest().is_none());
+            sender.send_replace(Arc::new(TopicSnapshot::default()));
+            second.cancelled().await;
+            sender.send_replace(catalog);
+            let replacement = requests.recv().await.unwrap();
+            assert_eq!(replacement.topic, "/b/value");
+            drop(observation);
+            replacement.cancelled().await;
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn projection_leases_release_unused_indexes() {

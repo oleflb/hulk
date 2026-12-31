@@ -1,4 +1,5 @@
 use byteorder::LittleEndian;
+pub use ros_z_cdr::{CDR_HEADER_LE, CdrError};
 use ros_z_cdr::{CdrBuffer, SerdeCdrSerializer, ZBufWriter};
 use ros_z_schema::{
     PrimitiveTypeDef, SchemaBundle, SchemaError, SchemaHash, SequenceLengthDef, TypeDef, TypeName,
@@ -14,27 +15,10 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use zenoh_buffers::ZBuf;
 
-use crate::attachment::{ENDPOINT_GLOBAL_ID_SIZE, EndpointGlobalId};
-use crate::entity::TypeInfo;
+use crate::entity::{ENDPOINT_GLOBAL_ID_SIZE, EndpointGlobalId, TypeInfo};
 use crate::schema::{MessageSchema, SchemaBuilder};
 
 pub mod report;
-
-/// Error returned when CDR bytes cannot be decoded into the requested type.
-#[derive(Debug, thiserror::Error)]
-pub enum CdrError {
-    #[error("CDR deserialization error: {0}")]
-    Message(String),
-
-    #[error("CDR deserialization error: {0}")]
-    Cdr(#[from] ros_z_cdr::Error),
-}
-
-impl CdrError {
-    fn message(message: impl Into<String>) -> Self {
-        Self::Message(message.into())
-    }
-}
 
 /// Error returned when CDR bytes cannot be encoded from the requested type.
 #[derive(Debug, thiserror::Error)]
@@ -156,6 +140,7 @@ pub trait Message: MessageSchema + Send + Sync + 'static {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn validated_type_info_for_schema<T>(schema: &SchemaBundle) -> TypeInfo
 where
     T: Message,
@@ -638,9 +623,6 @@ pub trait WireDecoder {
 
 // ── Serde-backed CDR serialization for typed messages ─────────────────────────────────────
 
-/// CDR encapsulation header for little-endian encoding
-pub const CDR_HEADER_LE: [u8; 4] = [0x00, 0x01, 0x00, 0x00];
-
 impl<T> WireEncoder for SerdeCdrCodec<T>
 where
     T: Serialize,
@@ -681,21 +663,7 @@ where
     type Error = CdrError;
 
     fn deserialize(input: Self::Input<'_>) -> Result<Self::Output, Self::Error> {
-        if input.len() < 4 {
-            return Err(CdrError::message("CDR data too short for header"));
-        }
-        let representation_identifier = &input[0..2];
-        if representation_identifier != [0x00, 0x01] {
-            return Err(CdrError::message(format!(
-                "Expected CDR_LE encapsulation ({:?}), found {:?}",
-                [0x00, 0x01],
-                representation_identifier
-            )));
-        }
-        let payload = &input[4..];
-        let x =
-            ros_z_cdr::from_bytes::<T, byteorder::LittleEndian>(payload).map_err(CdrError::from)?;
-        Ok(x.0)
+        ros_z_cdr::from_encapsulated_bytes(input)
     }
 }
 

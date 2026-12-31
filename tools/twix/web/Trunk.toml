@@ -1,0 +1,2 @@
+[watch]
+watch = [".", "../src", "../presets", "../Cargo.toml", "../../../crates/ros-z-debug/src", "../../../crates/ros-z-web/src"]

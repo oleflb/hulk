@@ -1,18 +1,10 @@
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::watch;
 
-use super::{LayerPath, ParameterKey, ProvenanceMap};
+use super::{LayerPath, ParameterKey, ParameterTimestamp, ProvenanceMap};
 use crate::time::Clock;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, ros_z::Message)]
-#[message(name = "ros_z_parameter::ParameterTimestamp")]
-pub struct ParameterTimestamp {
-    pub sec: i64,
-    pub nanosec: u32,
-}
 
 impl ParameterTimestamp {
     pub fn now_from(clock: &Clock) -> Self {

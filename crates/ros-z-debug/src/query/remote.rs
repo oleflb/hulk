@@ -1,10 +1,17 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use bincode::{DefaultOptions, Options};
-use ros_z::{node::Node, time::Time};
+#[cfg(not(target_arch = "wasm32"))]
+use ros_z::node::Node;
+use ros_z::time::Time;
 use serde::{Deserialize, Serialize};
-use tokio::{sync::watch, task::JoinHandle};
-use zenoh::query::ConsolidationMode;
+use tokio::sync::{mpsc, watch};
+use tokio_util::sync::CancellationToken;
+#[cfg(not(target_arch = "wasm32"))]
+use zenoh::{
+    handlers::FifoChannelHandler,
+    query::{ConsolidationMode, Reply},
+};
 
 use super::{
     Backend, Cursor, CursorHandle, CursorPosition, CursorRange, PlanObservation, PlanSnapshot,
@@ -13,7 +20,7 @@ use super::{
     plan_observation::PlanSender,
     query_error,
 };
-use crate::{Error, Result, TopicReference};
+use crate::{Error, Result, TopicReference, runtime};
 
 pub const MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -115,43 +122,126 @@ pub fn decode(bytes: &[u8]) -> Result<Response> {
     })
 }
 
-async fn request_catalog(node: &Node, key: &str) -> Result<RecordingInfo> {
-    let payload = serde_json::to_vec(&Request::Catalog).map_err(query_error)?;
-    let replies = node
-        .session()
-        .get(key)
-        .payload(payload)
-        .consolidation(ConsolidationMode::None)
-        .timeout(Duration::from_secs(120))
-        .await
-        .map_err(query_error)?;
-    let reply = replies.recv_async().await.map_err(query_error)?;
-    let sample = reply
-        .into_result()
-        .map_err(|error| query_error(String::from_utf8_lossy(&error.payload().to_bytes())))?;
-    match decode(&sample.payload().to_bytes())? {
-        Response::Catalog(info) => Ok(info),
-        Response::RecordingChanged => Err(Error::RecordingChanged),
-        Response::Error(error) => Err(query_error(error)),
-        _ => Err(query_error("expected recording catalog")),
+pub const QUERY_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// One unconsolidated query. Drop the reply sender on ResponseFinal.
+pub struct RemoteQuery {
+    pub key: String,
+    pub payload: Vec<u8>,
+    pub replies: mpsc::Sender<Result<Response>>,
+}
+
+#[derive(Clone)]
+pub struct RemoteConnector(Transport);
+
+#[derive(Clone)]
+enum Transport {
+    #[cfg(not(target_arch = "wasm32"))]
+    Native(Arc<Node>),
+    Scoped(mpsc::Sender<RemoteQuery>),
+}
+
+enum Replies {
+    #[cfg(not(target_arch = "wasm32"))]
+    Native(FifoChannelHandler<Reply>),
+    Scoped(mpsc::Receiver<Result<Response>>),
+}
+
+impl Replies {
+    async fn next(&mut self) -> Option<Result<Response>> {
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Native(replies) => {
+                let reply = replies.recv_async().await.ok()?;
+                Some(match reply.into_result() {
+                    Ok(sample) => decode(&sample.payload().to_bytes()),
+                    Err(error) => Err(query_error(String::from_utf8_lossy(
+                        &error.payload().to_bytes(),
+                    ))),
+                })
+            }
+            Self::Scoped(replies) => replies.recv().await,
+        }
+    }
+}
+
+impl RemoteConnector {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn from_node(node: Arc<Node>) -> Self {
+        Self(Transport::Native(node))
+    }
+
+    pub fn from_source(requests: mpsc::Sender<RemoteQuery>) -> Self {
+        Self(Transport::Scoped(requests))
+    }
+
+    async fn request(&self, key: &str, command: Request) -> Result<Replies> {
+        let payload = serde_json::to_vec(&command).map_err(query_error)?;
+        match &self.0 {
+            #[cfg(not(target_arch = "wasm32"))]
+            Transport::Native(node) => node
+                .session()
+                .get(key)
+                .payload(payload)
+                .consolidation(ConsolidationMode::None)
+                .timeout(QUERY_TIMEOUT)
+                .await
+                .map(Replies::Native)
+                .map_err(query_error),
+            Transport::Scoped(requests) => {
+                let (replies, receiver) = mpsc::channel(2);
+                requests
+                    .send(RemoteQuery {
+                        key: key.to_owned(),
+                        payload,
+                        replies,
+                    })
+                    .await
+                    .map_err(|_| query_error("session closed"))?;
+                Ok(Replies::Scoped(receiver))
+            }
+        }
+    }
+
+    async fn catalog(&self, key: &str) -> Result<RecordingInfo> {
+        let mut replies = self.request(key, Request::Catalog).await?;
+        match replies
+            .next()
+            .await
+            .ok_or_else(|| query_error("no recording catalog"))??
+        {
+            Response::Catalog(info) => Ok(info),
+            Response::RecordingChanged => Err(Error::RecordingChanged),
+            Response::Error(error) => Err(query_error(error)),
+            _ => Err(query_error("expected recording catalog")),
+        }
+    }
+
+    pub async fn connect(&self, namespace: &str) -> Result<RemoteMcap> {
+        RemoteMcap::open(self.clone(), namespace).await
     }
 }
 
 pub struct RemoteMcap {
     replaced: watch::Sender<bool>,
-    catalog_check: JoinHandle<()>,
+    catalog_check: CancellationToken,
     bounds: watch::Sender<(Time, Time)>,
     namespace: String,
-    node: Arc<Node>,
+    connector: RemoteConnector,
     key: String,
     info: Arc<RecordingInfo>,
     topics: TopicList,
 }
 
 impl RemoteMcap {
+    #[cfg(not(target_arch = "wasm32"))]
     pub async fn connect(node: Arc<Node>, namespace: &str) -> Result<Self> {
+        RemoteConnector::from_node(node).connect(namespace).await
+    }
+
+    async fn open(connector: RemoteConnector, namespace: &str) -> Result<Self> {
         let key = query_key(namespace);
-        let info = request_catalog(&node, &key).await?;
+        let info = connector.catalog(&key).await?;
         if info.start > info.end {
             return Err(query_error("invalid recording bounds"));
         }
@@ -174,33 +264,41 @@ impl RemoteMcap {
             error: None,
         }));
         let replaced = watch::channel(false).0;
-        let catalog_check = {
-            let (node, key, instance, replaced) = (
-                Arc::clone(&node),
+        let catalog_check = CancellationToken::new();
+        {
+            let stop = catalog_check.clone();
+            let (connector, key, instance, replaced) = (
+                connector.clone(),
                 key.clone(),
                 info.instance.clone(),
                 replaced.clone(),
             );
-            tokio::spawn(async move {
+            runtime::spawn(async move {
                 loop {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    if let Ok(Ok(info)) =
-                        tokio::time::timeout(Duration::from_secs(3), request_catalog(&node, &key))
-                            .await
+                    tokio::select! {
+                        _ = stop.cancelled() => break,
+                        _ = runtime::sleep(Duration::from_secs(1)) => {},
+                    }
+                    let result = tokio::select! {
+                        _ = stop.cancelled() => break,
+                        _ = runtime::sleep(Duration::from_secs(3)) => continue,
+                        result = connector.catalog(&key) => result,
+                    };
+                    if let Ok(info) = result
                         && info.instance != instance
                     {
                         replaced.send_replace(true);
                         break;
                     }
                 }
-            })
-        };
+            });
+        }
         Ok(Self {
             replaced,
             catalog_check,
             bounds: watch::channel((info.start, info.end)).0,
             namespace: namespace.into(),
-            node,
+            connector,
             key,
             info: Arc::new(info),
             topics: TopicList(receiver),
@@ -222,7 +320,7 @@ impl RemoteMcap {
 
 impl Drop for RemoteMcap {
     fn drop(&mut self) {
-        self.catalog_check.abort();
+        self.catalog_check.cancel();
     }
 }
 
@@ -235,7 +333,7 @@ impl Backend for RemoteMcap {
         plan.resolve_topics(&self.namespace)?;
         let (observation, sender) = PlanObservation::channel(cursor.clone());
         let worker = RemoteObservation {
-            node: Arc::clone(&self.node),
+            connector: self.connector.clone(),
             key: self.key.clone(),
             catalog: Arc::clone(&self.info),
             bounds: self.bounds.clone(),
@@ -244,13 +342,13 @@ impl Backend for RemoteMcap {
             plan,
             sender,
         };
-        tokio::spawn(worker.run());
+        runtime::spawn(worker.run());
         Ok(observation)
     }
 }
 
 struct RemoteObservation {
-    node: Arc<Node>,
+    connector: RemoteConnector,
     key: String,
     catalog: Arc<RecordingInfo>,
     bounds: watch::Sender<(Time, Time)>,
@@ -323,7 +421,7 @@ impl RemoteObservation {
                 _ = self.sender.closed() => break,
                 _ = replacement.changed() => {},
                 changed = positions.changed() => if changed.is_err() { break; },
-                _ = tokio::time::sleep(Duration::from_secs(1)), if result.is_err() => {},
+                _ = runtime::sleep(Duration::from_secs(1)), if result.is_err() => {},
             }
         }
     }
@@ -334,22 +432,10 @@ impl RemoteObservation {
             cursor: time,
             plan: self.plan.clone(),
         };
-        let payload = serde_json::to_vec(&command).map_err(query_error)?;
-        let replies = self
-            .node
-            .session()
-            .get(&self.key)
-            .payload(payload)
-            .consolidation(ConsolidationMode::None)
-            .timeout(Duration::from_secs(120))
-            .await
-            .map_err(query_error)?;
+        let mut replies = self.connector.request(&self.key, command).await?;
         let mut settled = false;
-        while let Ok(reply) = replies.recv_async().await {
-            let sample = reply.into_result().map_err(|error| {
-                query_error(String::from_utf8_lossy(&error.payload().to_bytes()))
-            })?;
-            match decode(&sample.payload().to_bytes())? {
+        while let Some(reply) = replies.next().await {
+            match reply? {
                 Response::PlanData(mut result) => {
                     if result.cursor != time {
                         return Err(query_error("plan response cursor mismatch"));
@@ -483,6 +569,48 @@ mod tests {
     fn query_key_resolves_namespace() {
         assert_eq!(query_key("/"), "hulk/mcap/query");
         assert_eq!(query_key("/replay/"), "hulk/mcap/replay/query");
+    }
+
+    #[tokio::test]
+    async fn scoped_queries_cancel_on_seek_and_stream_until_final() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (send, mut requests) = mpsc::channel(1);
+            let connector = RemoteConnector::from_source(send);
+            let (remote, ()) = tokio::join!(connector.connect("/replay"), async {
+                let query = requests.recv().await.unwrap();
+                assert_eq!(query.key, query_key("/replay"));
+                assert!(matches!(serde_json::from_slice(&query.payload), Ok(Request::Catalog)));
+                query.replies.send(Ok(Response::Catalog(RecordingInfo {
+                    instance: "test".into(),
+                    name: "test.mcap".into(),
+                    start: Time::zero(),
+                    end: Time::from_nanos(10),
+                    topics: vec![],
+                }))).await.unwrap();
+            });
+            let remote = remote.unwrap();
+            let cursor = CursorHandle::new(Cursor::At(Time::zero()));
+            let observation = remote.observe(cursor.clone(), plan::cursor().plan()).unwrap();
+            let first = requests.recv().await.unwrap();
+            let time = Time::from_nanos(5);
+            cursor.set(Cursor::At(time));
+            first.replies.closed().await;
+            let query = requests.recv().await.unwrap();
+            assert!(matches!(serde_json::from_slice(&query.payload),
+                Ok(Request::Plan { instance, cursor, .. }) if instance == "test" && cursor == time));
+            let mut updates = observation.subscribe_updates();
+            updates.borrow_and_update();
+            for end in [20, 30] {
+                let mut data = Evaluation::unresolved(time, State::Ready(Value::Time(Some(time))));
+                data.bounds = Some((Time::zero(), Time::from_nanos(end)));
+                query.replies.send(Ok(Response::PlanData(data))).await.unwrap();
+                updates.changed().await.unwrap();
+                assert_eq!(remote.bounds().1, Time::from_nanos(end));
+            }
+            drop(query);
+            drop(requests);
+            assert!(connector.connect("/replay").await.is_err());
+        }).await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

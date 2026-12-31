@@ -1,5 +1,11 @@
 //! Read-only subscription helpers for `ros-z` debug tooling.
 //!
+//! On both native and `wasm32-unknown-unknown`, use [`TopicObserver::from_connection`]
+//! with a [`query::Connection`]. The native [`query::Live`] constructor uses a ROS-Z
+//! node; browser clients obtain `Live` through `ros_z_web::Client::with_live`
+//! (feature `debug`). Keep the browser session running while reading observations.
+//! Node-based builders are native-only. Browser sessions supply a [`query::RemoteConnector`].
+//!
 //! `CachedSubscription` handles keep the latest sample, optional time-window
 //! history, status, and live update notifications. Drop the last handle to stop
 //! the underlying subscription task.
@@ -74,19 +80,24 @@
 //! # }
 //! ```
 
+#[cfg(not(target_arch = "wasm32"))]
 mod builder;
 mod cache;
 mod error;
 mod event;
+// Query-backed caches read windows from plan snapshots; only native subscribers insert.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod history;
 mod observation;
 mod policy;
 pub mod query;
 mod retention;
+mod runtime;
 mod sample;
 mod status;
 mod topic;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub use builder::{CachedSubscriptionBuilder, CachedSubscriptionNodeExt};
 pub use cache::{CachedJsonSubscription, CachedSubscription};
 pub use error::{Error, Result};

@@ -1,4 +1,6 @@
-use std::{collections::BTreeSet, future::Future, time::Duration};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Duration;
+use std::{collections::BTreeSet, future::Future};
 
 use color_eyre::{
     Report,
@@ -13,12 +15,44 @@ use ros_z::parameter::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio_util::task::AbortOnDropHandle;
+use tokio::sync::oneshot;
 
 use crate::panel::{Panel, PanelCreationContext, PanelUiContext};
 
 const PARAMETER_SNAPSHOT_SUFFIX: &str = "/parameter/get_snapshot";
+#[cfg(not(target_arch = "wasm32"))]
 const REMOTE_PARAMETER_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[cfg(not(target_arch = "wasm32"))]
+fn service_names(context: &PanelUiContext<'_>) -> Vec<String> {
+    context
+        .backend
+        .graph()
+        .lock()
+        .services()
+        .map(|s| s.topic.clone())
+        .collect()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn service_names(context: &PanelUiContext<'_>) -> Vec<String> {
+    context
+        .backend
+        .parameters()
+        .map(|p| p.service_names())
+        .unwrap_or_default()
+}
+
+fn remote_client(
+    context: &PanelUiContext<'_>,
+    node: String,
+) -> Result<RemoteParameterClient, Report> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let backend = context.backend.node();
+    #[cfg(target_arch = "wasm32")]
+    let backend = context.backend.parameters();
+    RemoteParameterClient::new(backend, node).wrap_err("failed to create remote parameter client")
+}
 
 pub struct ParameterPanel {
     node_editor: String,
@@ -141,7 +175,9 @@ struct RemoteState {
     pending_count: usize,
     event_subscription_node: Option<String>,
     event_subscription_generation: u64,
-    event_subscription_task: Option<AbortOnDropHandle<()>>,
+    event_subscription_task: Option<oneshot::Sender<()>>,
+    #[cfg(target_arch = "wasm32")]
+    connection_generation: u64,
     refresh_snapshot_after_pending: bool,
     refresh_snapshot_metadata_after_pending: bool,
 }
@@ -156,6 +192,8 @@ impl Default for RemoteState {
             event_subscription_node: None,
             event_subscription_generation: 0,
             event_subscription_task: None,
+            #[cfg(target_arch = "wasm32")]
+            connection_generation: 0,
             refresh_snapshot_after_pending: false,
             refresh_snapshot_metadata_after_pending: false,
         }
@@ -206,17 +244,13 @@ impl Panel for ParameterPanel {
     }
 
     fn header_ui(&mut self, ui: &mut Ui, context: PanelUiContext<'_>) {
+        #[cfg(target_arch = "wasm32")]
+        self.sync_connection(&context);
         self.drain_remote_results(&context);
         self.ensure_event_subscription(&context);
 
         let namespace = context.backend.namespace();
-        let service_names = {
-            let graph = context.backend.graph().lock();
-            graph
-                .services()
-                .map(|service| service.topic.clone())
-                .collect::<Vec<_>>()
-        };
+        let service_names = service_names(&context);
         let nodes = parameter_node_completions(&service_names, &namespace, &self.node_editor);
         let (layers, path_completions) = self
             .snapshot
@@ -307,14 +341,11 @@ impl Panel for ParameterPanel {
     }
 
     fn ui(&mut self, ui: &mut Ui, context: PanelUiContext<'_>) {
-        let nodes = {
-            let graph = context.backend.graph().lock();
-            parameter_node_completions(
-                graph.services().map(|service| &service.topic),
-                &context.backend.namespace(),
-                &self.node_editor,
-            )
-        };
+        let nodes = parameter_node_completions(
+            service_names(&context),
+            &context.backend.namespace(),
+            &self.node_editor,
+        );
 
         ui.vertical(|ui| {
             if nodes.is_empty() {
@@ -348,6 +379,34 @@ impl Panel for ParameterPanel {
 }
 
 impl ParameterPanel {
+    #[cfg(target_arch = "wasm32")]
+    fn sync_connection(&mut self, context: &PanelUiContext<'_>) {
+        let generation = context.backend.presentation_identity().0;
+        if self.remote.connection_generation == generation {
+            return;
+        }
+        // Drop the old result queue as well as the subscription: revisions are session-local.
+        self.remote = RemoteState {
+            connection_generation: generation,
+            ..Default::default()
+        };
+        self.snapshot = None;
+        self.value_revision = None;
+        self.latest_snapshot_revision = None;
+        self.effective_source_layer.clear();
+        if self.is_value_dirty() {
+            self.status = Status::Error(
+                "Connection changed. Refresh before setting to discard local edits.".into(),
+            );
+        } else {
+            self.clear_value_state();
+            self.status = Status::Idle;
+            if !self.node.is_empty() && context.backend.parameters().is_some() {
+                self.spawn_snapshot_fetch(context, SnapshotRequestKind::Manual);
+            }
+        }
+    }
+
     fn commit_node(&mut self, service_names: &[String], namespace: &str) -> bool {
         let next = match resolve_parameter_node(service_names, namespace, &self.node_editor) {
             Ok(node) => node,
@@ -474,18 +533,15 @@ impl ParameterPanel {
             node: self.node.clone(),
             kind,
         };
-        let backend_node = context.backend.node();
+        let client = remote_client(context, request.node.clone());
         let sender = self.remote.sender.clone();
         let egui_context = context.egui_context.clone();
         self.remote.pending_count += 1;
         self.status = Status::Info("Loading parameter snapshot...".to_string());
 
-        context.backend.runtime_handle().spawn(async move {
-            let target_node = request.node.clone();
+        context.backend.spawn(async move {
             let result = run_remote_operation("fetching parameter snapshot", async move {
-                let client = RemoteParameterClient::new(backend_node, target_node)
-                    .wrap_err("failed to create remote parameter client")?;
-                client
+                client?
                     .get_snapshot()
                     .await
                     .wrap_err("failed to fetch parameter snapshot")
@@ -504,17 +560,14 @@ impl ParameterPanel {
             node: self.node.clone(),
             kind: SnapshotRequestKind::Manual,
         };
-        let backend_node = context.backend.node();
+        let client = remote_client(context, request.node.clone());
         let sender = self.remote.sender.clone();
         let egui_context = context.egui_context.clone();
         self.remote.pending_count += 1;
 
-        context.backend.runtime_handle().spawn(async move {
-            let target_node = request.node.clone();
+        context.backend.spawn(async move {
             let result = run_remote_operation("fetching parameter snapshot metadata", async move {
-                let client = RemoteParameterClient::new(backend_node, target_node)
-                    .wrap_err("failed to create remote parameter client")?;
-                client
+                client?
                     .get_snapshot()
                     .await
                     .wrap_err("failed to fetch parameter snapshot")
@@ -531,16 +584,20 @@ impl ParameterPanel {
         {
             return;
         }
+        #[cfg(target_arch = "wasm32")]
+        if context.backend.parameters().is_none() {
+            return;
+        }
         self.remote.event_subscription_node = Some(self.node.clone());
         self.remote.event_subscription_generation += 1;
         let generation = self.remote.event_subscription_generation;
         let node = self.node.clone();
-        let backend_node = context.backend.node();
+        let client = remote_client(context, node.clone());
         let sender = self.remote.sender.clone();
         let egui_context = context.egui_context.clone();
 
-        let task = context.backend.runtime_handle().spawn(async move {
-            let Ok(client) = RemoteParameterClient::new(backend_node, node.clone()) else {
+        let task = async move {
+            let Ok(client) = client else {
                 let _ = sender
                     .send(RemoteOperationResult::EventSubscriptionFailed { generation, node });
                 egui_context.request_repaint();
@@ -552,7 +609,17 @@ impl ParameterPanel {
                 egui_context.request_repaint();
                 return;
             };
-            while let Ok(event) = subscriber.recv().await {
+            #[cfg(target_arch = "wasm32")]
+            let mut subscriber = subscriber;
+            loop {
+                #[cfg(not(target_arch = "wasm32"))]
+                let Ok(event) = subscriber.recv().await else {
+                    break;
+                };
+                #[cfg(target_arch = "wasm32")]
+                let Some(event) = subscriber.recv().await else {
+                    break;
+                };
                 let NodeParameterEvent {
                     node_fqn, revision, ..
                 } = event;
@@ -566,8 +633,15 @@ impl ParameterPanel {
             let _ =
                 sender.send(RemoteOperationResult::EventSubscriptionFailed { generation, node });
             egui_context.request_repaint();
+        };
+        let (cancel, cancelled) = oneshot::channel();
+        self.remote.event_subscription_task = Some(cancel);
+        context.backend.spawn(async move {
+            tokio::select! {
+                _ = cancelled => {},
+                _ = task => {},
+            }
         });
-        self.remote.event_subscription_task = Some(AbortOnDropHandle::new(task));
     }
 
     fn spawn_value_fetch(&mut self, context: &PanelUiContext<'_>) {
@@ -579,19 +653,16 @@ impl ParameterPanel {
             node: self.node.clone(),
             path: self.path.clone(),
         };
-        let backend_node = context.backend.node();
+        let client = remote_client(context, request.node.clone());
         let sender = self.remote.sender.clone();
         let egui_context = context.egui_context.clone();
         self.remote.pending_count += 1;
         self.status = Status::Info("Loading parameter value...".to_string());
 
-        context.backend.runtime_handle().spawn(async move {
-            let target_node = request.node.clone();
+        context.backend.spawn(async move {
             let path = request.path.clone();
             let result = run_remote_operation("fetching parameter value", async move {
-                let client = RemoteParameterClient::new(backend_node, target_node)
-                    .wrap_err("failed to create remote parameter client")?;
-                client
+                client?
                     .get_value(path)
                     .await
                     .wrap_err("failed to fetch parameter value")
@@ -687,21 +758,18 @@ impl ParameterPanel {
             }
         };
 
-        let backend_node = context.backend.node();
+        let client = remote_client(context, request.node.clone());
         let sender = self.remote.sender.clone();
         let egui_context = context.egui_context.clone();
         self.remote.pending_count += 1;
         self.status = Status::Info("Setting parameter value...".to_string());
 
-        context.backend.runtime_handle().spawn(async move {
-            let target_node = request.node.clone();
+        context.backend.spawn(async move {
             let path = request.path.clone();
             let target_layer = request.target_layer.clone();
             let expected_revision = request.expected_revision;
             let result = run_remote_operation("setting parameter value", async move {
-                let client = RemoteParameterClient::new(backend_node, target_node)
-                    .wrap_err("failed to create remote parameter client")?;
-                client
+                client?
                     .set_json(path, &value, target_layer, Some(expected_revision))
                     .await
                     .wrap_err("failed to set parameter value")
@@ -820,6 +888,16 @@ impl ParameterPanel {
         let Ok(response) = result else {
             return RemoteFollowUp::None;
         };
+        if !response.success || Some(response.revision) < self.latest_snapshot_revision {
+            return RemoteFollowUp::None;
+        }
+        // A metadata-only refresh must never rebase unsaved edits, even after reconnect.
+        if self.is_value_dirty() && self.value_revision.is_none() {
+            let Some(snapshot) = &self.snapshot else {
+                return RemoteFollowUp::None;
+            };
+            self.value_revision = Some(snapshot.revision);
+        }
         let Ok(path_completions) = parse_snapshot_path_completions(&response.value_json) else {
             return RemoteFollowUp::None;
         };
@@ -844,7 +922,10 @@ impl ParameterPanel {
         node: String,
         revision: u64,
     ) -> RemoteFollowUp {
-        if generation != self.remote.event_subscription_generation || node != self.node {
+        if generation != self.remote.event_subscription_generation
+            || node != self.node
+            || Some(revision) < self.latest_snapshot_revision
+        {
             return RemoteFollowUp::None;
         }
         if self.remote.pending_count > 0 {
@@ -1155,25 +1236,28 @@ async fn run_remote_operation<T, F>(operation: &'static str, future: F) -> Resul
 where
     F: Future<Output = Result<T, Report>>,
 {
-    tokio::time::timeout(REMOTE_PARAMETER_TIMEOUT, future)
+    #[cfg(target_arch = "wasm32")]
+    let result = future.await.wrap_err(operation);
+    #[cfg(not(target_arch = "wasm32"))]
+    let result = tokio::time::timeout(REMOTE_PARAMETER_TIMEOUT, future)
         .await
         .map_err(|_| {
             format!(
                 "timed out while {operation} after {}s",
                 REMOTE_PARAMETER_TIMEOUT.as_secs()
             )
-        })?
-        .map_err(|error| format!("{error:#}"))
+        })?;
+    result.map_err(|error| format!("{error:#}"))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use serde_json::json;
 
     use super::{
-        AbortOnDropHandle, NodeRemoteAction, Panel, ParameterPanel, RemoteFollowUp,
-        RemoteOperationResult, RemoteState, SetRequest, SnapshotRequest, SnapshotRequestKind,
-        SnapshotState, Status, ValueRequest, collect_parameter_paths, parameter_node_completions,
+        NodeRemoteAction, Panel, ParameterPanel, RemoteFollowUp, RemoteOperationResult,
+        RemoteState, SetRequest, SnapshotRequest, SnapshotRequestKind, SnapshotState, Status,
+        ValueRequest, collect_parameter_paths, parameter_node_completions,
         parameter_nodes_from_service_names, parse_editor_json, parse_snapshot_path_completions,
         resolve_parameter_node,
     };
@@ -1567,17 +1651,13 @@ mod tests {
 
     #[test]
     fn node_change_clears_event_subscription_task() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let task = runtime.spawn(std::future::pending::<()>());
+        let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
         let mut panel = ParameterPanel {
             node: "/motion/walk".to_string(),
             remote: RemoteState {
                 event_subscription_node: Some("/motion/walk".to_string()),
                 event_subscription_generation: 2,
-                event_subscription_task: Some(AbortOnDropHandle::new(task)),
+                event_subscription_task: Some(cancel),
                 ..Default::default()
             },
             ..Default::default()
@@ -1588,6 +1668,10 @@ mod tests {
         assert_eq!(panel.remote.event_subscription_node, None);
         assert_eq!(panel.remote.event_subscription_generation, 3);
         assert!(panel.remote.event_subscription_task.is_none());
+        assert_eq!(
+            cancelled.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        );
     }
 
     #[test]
@@ -1809,6 +1893,35 @@ mod tests {
         assert_eq!(panel.value_revision, Some(7));
         assert_eq!(panel.latest_snapshot_revision, Some(9));
         assert!(matches!(panel.status, Status::Error(_)));
+    }
+
+    #[test]
+    fn late_events_and_metadata_cannot_rebase_dirty_edits() {
+        let mut panel = ParameterPanel {
+            node: "/motion/walk".into(),
+            path: "walk.speed".into(),
+            layer: "robot".into(),
+            value_editor: "0.8".into(),
+            clean_value_editor: "0.7".into(),
+            value_revision: Some(7),
+            ..Default::default()
+        };
+        let node = panel.node.clone();
+        panel.handle_event_result(0, node.clone(), 9);
+        panel.handle_event_result(0, node.clone(), 7);
+        let request = SnapshotRequest {
+            node,
+            kind: SnapshotRequestKind::Manual,
+        };
+        panel.handle_snapshot_metadata_result(request.clone(), Ok(snapshot_response(&["robot"])));
+        assert_eq!(panel.latest_snapshot_revision, Some(9));
+        assert!(panel.set_request().is_err());
+
+        panel.value_revision = None;
+        panel.latest_snapshot_revision = None;
+        panel.handle_snapshot_metadata_result(request, Ok(snapshot_response(&["robot"])));
+        assert!(panel.set_request().is_err());
+        assert_eq!(panel.value_editor, "0.8");
     }
 
     #[test]

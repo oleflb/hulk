@@ -13,12 +13,12 @@ use serde::{Deserialize, Serialize};
 use std::{fmt::Display, sync::Arc};
 use tokio::sync::watch;
 
-pub use live::{Live, LiveRetention};
+pub use live::{Live, LiveFeed, LiveRetention};
 pub use plan_observation::{
     PlanObservation, PlanSnapshot, PlanStatus, PlanValue, TypedPlanObservation, TypedPlanSnapshot,
 };
 pub use projection::{ProjectionError, TimeEncoding, TimeProjection};
-pub use remote::RemoteMcap;
+pub use remote::{RemoteConnector, RemoteMcap};
 pub use typed::{Connection, decode_record};
 
 pub const MAX_ROWS: usize = 4096;

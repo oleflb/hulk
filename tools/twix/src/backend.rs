@@ -1,112 +1,95 @@
-use std::{
-    collections::BTreeSet,
-    sync::{
-        Arc, Mutex, MutexGuard,
-        atomic::{AtomicU64, Ordering},
-    },
+use std::collections::BTreeSet;
+use std::sync::{
+    Arc, Mutex, MutexGuard,
+    atomic::{AtomicU64, Ordering},
 };
 
 use crate::replay::ReplaySession;
 use color_eyre::{Result, eyre::Context as _};
-use ros_z::{context::ContextBuilder, graph::Graph, node::Node, prelude::*};
 use ros_z_debug::{
     TopicObserver, TopicObserverOptions,
-    query::{Connection, Cursor, CursorHandle, Live, LiveRetention, RemoteMcap, TopicList},
+    query::{Backend, Connection, Cursor, CursorHandle, RemoteMcap, TopicList},
 };
-use tokio::runtime::Handle;
-use uuid::Uuid;
+
+#[cfg_attr(target_arch = "wasm32", path = "platform/web.rs")]
+#[cfg_attr(not(target_arch = "wasm32"), path = "platform/native.rs")]
+mod platform;
 
 pub struct RobotBackend {
-    runtime_handle: Handle,
-    context: Arc<Context>,
-    node: Arc<Node>,
+    resources: platform::Resources,
     observer: TopicObserver,
     namespace: Mutex<String>,
     connection_generation: AtomicU64,
-    replay: Mutex<ReplaySession>,
     connection: Mutex<Connection>,
-    live: Arc<Live>,
+    live: Mutex<(Arc<dyn Backend>, Cursor)>,
+    replay: Mutex<ReplaySession>,
 }
 
 impl RobotBackend {
-    #[cfg(test)]
-    pub(crate) async fn isolated_for_test(
-        runtime_handle: Handle,
-        namespace: String,
-    ) -> Result<Self> {
-        Self::new(runtime_handle, namespace, ros_z::config::isolated_config()).await
+    pub fn discovered_namespaces<'a>(
+        nodes: impl Iterator<Item = &'a ros_z::entity::NodeEntity>,
+    ) -> Vec<String> {
+        nodes
+            .map(|node| node.namespace.trim_matches('/'))
+            .filter(|namespace| *namespace != "_twix")
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|namespace| format!("/{namespace}"))
+            .collect()
     }
 
-    pub(crate) async fn new(
-        runtime_handle: Handle,
+    fn from_connection(
+        resources: platform::Resources,
+        connection: Connection,
         namespace: String,
-        config: zenoh::Config,
     ) -> Result<Self> {
-        let context = Arc::new(
-            ContextBuilder::default()
-                .with_zenoh_config(config)
-                .with_namespace("/_twix")
-                .build()
-                .await
-                .wrap_err("failed to build ROS-Z context")?,
-        );
-        let node_name = twix_node_name();
-        let node = Arc::new(
-            context
-                .create_node(node_name)
-                .build()
-                .await
-                .wrap_err("failed to create Twix ROS-Z node")?,
-        );
         let options = TopicObserverOptions::with_namespace(namespace.clone())
             .wrap_err("failed to configure initial Twix namespace")?;
-        let observer = TopicObserver::new(Arc::clone(&node), options);
-        let live = Arc::new(Live::new(Arc::clone(&node), LiveRetention::default()));
-        let connection = Connection {
-            backend: live.clone(),
-            cursor: CursorHandle::new(Cursor::Live),
-        };
-        observer.set_backend(connection.clone());
+        let observer = TopicObserver::from_connection(connection.clone(), options);
 
         Ok(Self {
-            runtime_handle,
-            context,
-            node,
+            resources,
             observer,
             namespace: Mutex::new(namespace),
             connection_generation: AtomicU64::new(0),
-            replay: Mutex::new(Default::default()),
+            live: Mutex::new((
+                connection.backend.clone(),
+                connection.cursor.position().cursor,
+            )),
+            replay: Mutex::default(),
             connection: Mutex::new(connection),
-            live,
         })
-    }
-
-    pub fn runtime_handle(&self) -> &Handle {
-        &self.runtime_handle
-    }
-
-    pub fn node(&self) -> Arc<Node> {
-        self.node.clone()
-    }
-
-    pub fn graph(&self) -> &Graph {
-        self.context.graph().as_ref()
     }
 
     pub fn observer(&self) -> &TopicObserver {
         &self.observer
     }
 
+    pub fn observe_dynamic(
+        &self,
+        topic: &str,
+    ) -> ros_z_debug::Result<ros_z_debug::DynamicTopicObservation> {
+        let _runtime = self.enter_runtime();
+        Ok(self.observer.observe_dynamic(topic)?.spawn())
+    }
+
     pub fn query_connection(&self) -> Connection {
         self.connection.lock().expect("connection mutex").clone()
     }
 
-    pub fn topics(&self) -> TopicList {
-        self.connection
-            .lock()
-            .expect("connection mutex")
-            .backend
-            .topics()
+    pub(crate) fn enter_runtime(&self) -> Option<tokio::runtime::EnterGuard<'_>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Some(self.runtime_handle().enter())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
+    }
+
+    pub fn replay(&self) -> MutexGuard<'_, ReplaySession> {
+        self.replay.lock().expect("replay mutex")
     }
 
     pub fn use_recording(&self, remote: Arc<RemoteMcap>, cursor: CursorHandle) {
@@ -117,15 +100,24 @@ impl RobotBackend {
     }
 
     pub fn use_live(&self) {
+        let (backend, cursor) = self.live.lock().expect("live connection mutex").clone();
         self.set_connection(Connection {
-            backend: self.live.clone(),
-            cursor: CursorHandle::new(Cursor::Live),
+            backend,
+            cursor: CursorHandle::new(cursor),
         });
     }
 
+    pub fn topics(&self) -> TopicList {
+        self.connection
+            .lock()
+            .expect("connection mutex")
+            .backend
+            .topics()
+    }
+
     fn set_connection(&self, connection: Connection) {
-        self.observer.set_backend(connection.clone());
         let mut current = self.connection.lock().expect("connection mutex");
+        self.observer.set_backend(connection.clone());
         *current = connection;
         self.connection_generation.fetch_add(1, Ordering::Relaxed);
     }
@@ -137,26 +129,15 @@ impl RobotBackend {
             .clone()
     }
 
-    pub fn namespaces(&self) -> Vec<String> {
-        let graph = self.graph().lock();
-        graph
-            .nodes()
-            .map(|node| node.namespace.trim_matches('/'))
-            .filter(|namespace| *namespace != "_twix")
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .map(|namespace| format!("/{namespace}"))
-            .collect()
-    }
-
     pub fn set_namespace(&self, namespace: String) -> Result<()> {
+        let mut current = self
+            .namespace
+            .lock()
+            .expect("namespace mutex should not be poisoned");
         self.observer
             .set_namespace(namespace.clone())
             .wrap_err("failed to set Twix target namespace")?;
-        *self
-            .namespace
-            .lock()
-            .expect("namespace mutex should not be poisoned") = namespace;
+        *current = namespace;
         Ok(())
     }
 
@@ -168,52 +149,13 @@ impl RobotBackend {
             connection.cursor.position().revision,
         )
     }
-
-    pub fn replay(&self) -> MutexGuard<'_, ReplaySession> {
-        self.replay
-            .lock()
-            .expect("replay mutex should not be poisoned")
-    }
 }
 
-impl Drop for RobotBackend {
-    fn drop(&mut self) {
-        if let Err(error) = self.context.shutdown() {
-            log::error!("failed to shut down ROS-Z context: {error:#}");
-        }
-    }
-}
-
-fn twix_node_name() -> String {
-    let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown-host".to_string());
-    let host = sanitize_node_component(&host);
-    let id = Uuid::new_v4().simple().to_string();
-    let short_id = &id[..8];
-    format!("twix_{short_id}_{host}")
-}
-
-fn sanitize_node_component(value: &str) -> String {
-    let sanitized: String = value
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || character == '_' || character == '-' {
-                character
-            } else {
-                '_'
-            }
-        })
-        .collect();
-
-    if sanitized.is_empty() {
-        "unknown-host".to_string()
-    } else {
-        sanitized
-    }
-}
-
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+    use ros_z_debug::query::{Cursor, CursorHandle, Live, LiveRetention};
+    use tokio::runtime::Handle;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn backend_keeps_its_namespace_separate_from_target_and_environment() {

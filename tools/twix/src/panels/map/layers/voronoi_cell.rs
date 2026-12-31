@@ -16,8 +16,6 @@ impl Layer<Field> for VoronoiCell {
     const NAME: &'static str = "Voronoi Cells";
 
     fn new(backend: Arc<RobotBackend>) -> Self {
-        let _runtime_handle = backend.runtime_handle().enter();
-
         let blackboard = backend
             .observer()
             .observe_typed("behavior/blackboard")

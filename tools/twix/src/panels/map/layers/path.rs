@@ -20,8 +20,6 @@ impl Layer<Ground> for Path {
     const NAME: &'static str = "Path";
 
     fn new(backend: Arc<RobotBackend>) -> Self {
-        let _runtime_handle = backend.runtime_handle().enter();
-
         let motion_command = backend
             .observer()
             .observe_typed("behavior/motion_command")

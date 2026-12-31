@@ -65,6 +65,7 @@
 //! ```
 
 pub mod codec;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod discovery;
 pub mod error;
 pub mod json;
@@ -73,15 +74,18 @@ pub mod path;
 pub mod registry;
 pub mod schema;
 pub mod schema_query;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod schema_service;
+mod schema_wire;
 pub mod serialization;
 pub mod value;
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
 
 // Re-export main types
 pub use codec::{DynamicCdrCodec, DynamicPayload};
+#[cfg(not(target_arch = "wasm32"))]
 pub use discovery::{
     DiscoveredTopicSchema, DynamicRawSubscriberDiscoveryBuilder, DynamicSubscriberDiscoveryBuilder,
     TopicSchemaFingerprint, topic_schema_fingerprints_from_publishers,
@@ -101,28 +105,35 @@ pub use schema::{
     SchemaError, SequenceLengthDef, StructDef, TypeDef, TypeDefinition, TypeDefinitions, TypeName,
 };
 pub use schema_query::{
-    root_schema_from_response, schema_from_response, schema_from_response_with_hash,
+    root_schema_from_response, schema_from_response, schema_from_response_for_type,
+    schema_from_response_with_hash,
 };
-pub use schema_service::{
-    GetSchema, GetSchemaRequest, GetSchemaResponse, RegisteredSchema, SchemaService,
-};
+#[cfg(not(target_arch = "wasm32"))]
+pub use schema_service::{RegisteredSchema, SchemaService};
+pub use schema_wire::{GetSchema, GetSchemaRequest, GetSchemaResponse};
 pub use serialization::SerializationFormat;
 pub use value::{
     DynamicNamedValue, DynamicValue, EnumPayloadValue, EnumValue, FromDynamic, IntoDynamic,
 };
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use discovery::SchemaDiscovery;
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::pubsub::{Publisher, PublisherBuilder, Subscriber, SubscriberBuilder};
 
 /// Type alias for a dynamic message publisher.
+#[cfg(not(target_arch = "wasm32"))]
 pub type DynamicPublisher = Publisher<DynamicPayload, DynamicCdrCodec>;
 
 /// Type alias for a dynamic message subscriber.
+#[cfg(not(target_arch = "wasm32"))]
 pub type DynamicSubscriber = Subscriber<DynamicPayload, DynamicCdrCodec>;
 
 /// Type alias for a dynamic message publisher builder.
+#[cfg(not(target_arch = "wasm32"))]
 pub type DynamicPublisherBuilder = PublisherBuilder<DynamicPayload, DynamicCdrCodec>;
 
 /// Type alias for a dynamic message subscriber builder.
+#[cfg(not(target_arch = "wasm32"))]
 pub type DynamicSubscriberBuilder = SubscriberBuilder<DynamicPayload, DynamicCdrCodec>;

@@ -10,7 +10,7 @@ mod tree_layout;
 use std::collections::{HashMap, HashSet};
 
 use coordinate_systems::World;
-use eframe::egui::{Color32, ComboBox, Response, Stroke, Ui, pos2};
+use egui::{Color32, ComboBox, Response, Stroke, Ui, pos2};
 use linear_algebra::{Point2, point, vector};
 use types::behavior_tree::NodeTrace;
 

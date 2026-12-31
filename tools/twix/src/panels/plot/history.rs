@@ -156,7 +156,7 @@ impl TopicHistory {
         topic: &str,
         duration: Duration,
     ) -> ros_z_debug::Result<Self> {
-        let _runtime = context.backend().runtime_handle().enter();
+        let _runtime = context.backend().enter_runtime();
         let observation = context
             .backend()
             .observer()

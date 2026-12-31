@@ -36,6 +36,7 @@ pub(super) struct LayoutBehavior<'a> {
 impl Behavior<SelectablePanel> for LayoutBehavior<'_> {
     fn pane_ui(&mut self, ui: &mut Ui, tile_id: TileId, pane: &mut SelectablePanel) -> UiResponse {
         let kind = pane.kind();
+        let handles_space = matches!(kind, PanelKind::TimelinePanel | PanelKind::Unavailable);
         let pane = ui.scope_builder(
             UiBuilder::new()
                 .scope_id(pane_focus_id(self.tree_id, tile_id))
@@ -46,7 +47,7 @@ impl Behavior<SelectablePanel> for LayoutBehavior<'_> {
                 let clicked_in_pane = ui.response().container_contains_pointer()
                     && ui.input(|input| input.pointer.any_click());
                 if ui.response().has_focus()
-                    && kind != PanelKind::TimelinePanel
+                    && !handles_space
                     && !self.preset_ui.dialog_open()
                     && !Popup::is_any_open(ui.ctx())
                     && ui.input_mut(|input| {
@@ -213,7 +214,7 @@ impl Behavior<SelectablePanel> for LayoutBehavior<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::{super::TwixLayout, *};
     use crate::{

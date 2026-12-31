@@ -1,21 +1,18 @@
 //! Client-local playback. The Timeline panel retains its presentation and controls.
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
+use std::{sync::Arc, time::Duration};
+#[cfg(target_arch = "wasm32")]
+use web_time::Instant;
 
 use color_eyre::eyre::{Result, eyre};
 use eframe::egui::Context;
 use ros_z::time::Time;
 use ros_z_debug::query::{Cursor, CursorHandle, RemoteMcap};
 
-use tokio::{
-    sync::{
-        oneshot::{self, error::TryRecvError},
-        watch,
-    },
-    task::JoinHandle,
-    time::MissedTickBehavior,
+use tokio::sync::{
+    oneshot::{self, error::TryRecvError},
+    watch,
 };
 
 use crate::backend::RobotBackend;
@@ -37,7 +34,7 @@ pub struct ReplaySession {
     namespace: String,
     pub status: Option<ReplayStatus>,
     pub error: Option<String>,
-    request: Option<(JoinHandle<()>, oneshot::Receiver<Result<RemoteMcap>>)>,
+    request: Option<oneshot::Receiver<Result<RemoteMcap>>>,
     retry_at: Option<Instant>,
     cursor: Option<CursorHandle>,
     remote: Option<Arc<RemoteMcap>>,
@@ -46,6 +43,10 @@ pub struct ReplaySession {
 }
 
 impl ReplaySession {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
     pub fn position(&self) -> Option<u64> {
         self.status.as_ref().map(|status| status.position)
     }
@@ -122,13 +123,13 @@ impl ReplaySession {
         let namespace = backend.namespace();
         if self.namespace != namespace {
             backend.use_live();
-            *self = Self::default();
+            self.reset();
             self.namespace = namespace;
         }
         let completed = self
             .request
             .as_mut()
-            .and_then(|(_, receiver)| match receiver.try_recv() {
+            .and_then(|receiver| match receiver.try_recv() {
                 Ok(result) => Some(result),
                 Err(TryRecvError::Empty) => None,
                 Err(TryRecvError::Closed) => Some(Err(eyre!("recording discovery stopped"))),
@@ -153,9 +154,13 @@ impl ReplaySession {
                     let (playback, mut commands) = watch::channel((start, false, Instant::now()));
                     let driver_cursor = cursor.clone();
                     let driver_remote = Arc::clone(&remote);
-                    backend.runtime_handle().spawn(async move {
-                        let mut tick = tokio::time::interval(Duration::from_millis(16));
-                        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                    let driver = async move {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let mut tick = {
+                            let mut tick = tokio::time::interval(Duration::from_millis(16));
+                            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                            tick
+                        };
                         loop {
                             let playing = {
                                 let command = commands.borrow_and_update();
@@ -172,12 +177,20 @@ impl ReplaySession {
                                 }
                                 playing
                             };
+                            let next_tick = async {
+                                #[cfg(not(target_arch = "wasm32"))]
+                                tick.tick().await;
+                                #[cfg(target_arch = "wasm32")]
+                                gloo_timers::future::TimeoutFuture::new(16).await;
+                            };
                             tokio::select! {
+                                biased;
                                 changed = commands.changed() => if changed.is_err() { break; },
-                                _ = tick.tick(), if playing => {},
+                                _ = next_tick, if playing => {},
                             }
                         }
-                    });
+                    };
+                    backend.spawn(driver);
                     backend.use_recording(Arc::clone(&remote), cursor.clone());
                     self.remote = Some(remote);
                     self.cursor = Some(cursor);
@@ -233,52 +246,53 @@ impl ReplaySession {
             && self.request.is_none()
             && self.retry_at.is_none_or(|time| Instant::now() >= time)
         {
-            let node = backend.node();
+            let Some(connector) = backend.remote_connector() else {
+                return;
+            };
             let namespace = self.namespace.clone();
             let context = context.clone();
-            let (sender, receiver) = oneshot::channel();
-            let task = backend.runtime_handle().spawn(async move {
-                let result = tokio::time::timeout(
-                    Duration::from_secs(3),
-                    RemoteMcap::connect(node, &namespace),
-                )
-                .await
-                .map_err(|_| eyre!("recording server unavailable"))
-                .and_then(|result| result.map_err(Into::into));
+            let (mut sender, receiver) = oneshot::channel();
+            let discover = async move {
+                let connect = connector.connect(&namespace);
+                #[cfg(not(target_arch = "wasm32"))]
+                let timeout = tokio::time::sleep(Duration::from_secs(3));
+                #[cfg(target_arch = "wasm32")]
+                let timeout = gloo_timers::future::TimeoutFuture::new(3000);
+                let result = tokio::select! {
+                    biased;
+                    _ = sender.closed() => return,
+                    result = connect => result.map_err(Into::into),
+                    _ = timeout => Err(eyre!("recording server unavailable")),
+                };
                 let _ = sender.send(result);
                 context.request_repaint();
-            });
-            self.request = Some((task, receiver));
-        }
-    }
-}
-
-impl Drop for ReplaySession {
-    fn drop(&mut self) {
-        if let Some((task, _)) = &self.request {
-            task.abort();
+            };
+            backend.spawn(discover);
+            self.request = Some(receiver);
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(target_arch = "wasm32"))]
     use tokio::runtime::Handle;
 
     use super::*;
 
     fn session() -> ReplaySession {
-        let mut replay = ReplaySession::default();
-        replay.status = Some(ReplayStatus {
-            instance: "test".into(),
-            recording: "test".into(),
-            start: 10,
-            end: 20,
-            position: 10,
-            playing: false,
-        });
-        replay.cursor = Some(CursorHandle::new(Cursor::At(Time::from_nanos(10))));
-        replay
+        ReplaySession {
+            status: Some(ReplayStatus {
+                instance: "test".into(),
+                recording: "test".into(),
+                start: 10,
+                end: 20,
+                position: 10,
+                playing: false,
+            }),
+            cursor: Some(CursorHandle::new(Cursor::At(Time::from_nanos(10)))),
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -294,6 +308,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn reset_cancels_discovery_and_playback() {
+        let mut replay = session();
+        let (sender, receiver) = oneshot::channel();
+        replay.request = Some(receiver);
+        let (playback, commands) = watch::channel((10, false, Instant::now()));
+        replay.playback = Some(playback);
+        replay.reset();
+        assert!(sender.is_closed());
+        assert!(commands.has_changed().is_err());
+        assert!(replay.position().is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn namespace_change_after_retry_restores_live_connection() {
         let backend = RobotBackend::isolated_for_test(Handle::current(), "/recording".into())

@@ -36,7 +36,9 @@ thread_local! {
 pub use buffer::CdrBuffer;
 // Re-export byteorder types for convenience
 pub use byteorder::{BigEndian, LittleEndian};
-pub use deserializer::{CdrDeserializer, from_bytes, from_bytes_with};
+pub use deserializer::{
+    CDR_HEADER_LE, CdrDeserializer, CdrError, from_bytes, from_bytes_with, from_encapsulated_bytes,
+};
 pub use error::{Error, Result};
 #[cfg(target_endian = "little")]
 pub use plain::CdrPlain;

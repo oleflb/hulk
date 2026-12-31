@@ -146,6 +146,7 @@ impl Panel for MapPanel {
     const ICON: &'static str = egui_material_icons::icons::ICON_MAP.codepoint;
 
     fn new(context: PanelCreationContext) -> Self {
+        let _runtime = context.backend.enter_runtime();
         let field = EnabledLayer::new(context.backend.clone(), context.value, true);
         let ball_search_heatmap = EnabledLayer::new(context.backend.clone(), context.value, false);
         let path_obstacles = EnabledLayer::new(context.backend.clone(), context.value, false);
@@ -159,8 +160,6 @@ impl Panel for MapPanel {
         let obstacle_filter = EnabledLayer::new(context.backend.clone(), context.value, false);
         let voronoi_cells = EnabledLayer::new(context.backend.clone(), context.value, false);
 
-        let runtime_handle = context.backend.runtime_handle().clone();
-        let _runtime_context = runtime_handle.enter();
         let field_dimensions = context
             .backend
             .observer()
@@ -252,6 +251,10 @@ impl Panel for MapPanel {
     }
 
     fn ui(&mut self, ui: &mut Ui, _context: PanelUiContext<'_>) {
+        // Map layers sample independent observations without repaint subscriptions.
+        #[cfg(target_arch = "wasm32")]
+        ui.ctx().request_repaint_after(Duration::from_millis(33));
+
         let field_dimensions: FieldDimensions = match self.field_dimensions.latest().as_deref() {
             Some(sample_record) => sample_record.value,
             None => {

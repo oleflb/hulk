@@ -13,5 +13,5 @@ pub use node_parameter::{
     CommitOutcome, NodeParameters, NodeParametersExt, ParameterJsonWrite, ValidateHook,
 };
 pub use remote::{RemoteParameterClient, types::*};
-pub use snapshot::{NodeParametersSnapshot, ParameterSubscription, ParameterTimestamp};
-pub use types::{FieldPath, LayerPath, ParameterKey, ProvenanceMap};
+pub use snapshot::{NodeParametersSnapshot, ParameterSubscription};
+pub use types::{FieldPath, LayerPath, ParameterKey, ParameterTimestamp, ProvenanceMap};

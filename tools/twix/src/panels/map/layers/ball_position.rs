@@ -23,8 +23,6 @@ impl Layer<Field> for BallPosition {
     const NAME: &'static str = "Ball Position";
 
     fn new(backend: Arc<RobotBackend>) -> Self {
-        let _runtime_handle = backend.runtime_handle().enter();
-
         let ground_to_field = GroundToField::new(&backend);
 
         let ball_position = backend

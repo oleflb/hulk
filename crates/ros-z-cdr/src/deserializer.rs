@@ -11,6 +11,45 @@ use serde::de::{
 use crate::error::{Error, Result};
 use crate::primitives::CdrReader;
 
+pub const CDR_HEADER_LE: [u8; 4] = [0, 1, 0, 0];
+
+/// Error returned when a ROS-Z CDR payload cannot be decoded.
+#[derive(Debug, thiserror::Error)]
+pub enum CdrError {
+    #[error("CDR deserialization error: {0}")]
+    Message(String),
+
+    #[error("CDR deserialization error: {0}")]
+    Cdr(#[from] Error),
+}
+
+/// Decode a ROS-Z payload with a little-endian CDR encapsulation header.
+pub fn from_encapsulated_bytes<'de, T: serde::Deserialize<'de>>(
+    input: &'de [u8],
+) -> std::result::Result<T, CdrError> {
+    let Some((header, payload)) = input.split_first_chunk::<4>() else {
+        return Err(CdrError::Message("CDR data too short for header".into()));
+    };
+    if header[..2] != CDR_HEADER_LE[..2] {
+        return Err(CdrError::Message(format!(
+            "Expected CDR_LE encapsulation ({:?}), found {:?}",
+            &CDR_HEADER_LE[..2],
+            &header[..2],
+        )));
+    }
+    Ok(from_bytes::<T, byteorder::LittleEndian>(payload)?.0)
+}
+
+#[test]
+fn decodes_little_endian_encapsulated_string() {
+    let bytes = b"\x00\x01\x00\x00\x03\x00\x00\x00hi\x00";
+    assert_eq!(from_encapsulated_bytes::<&str>(bytes).unwrap(), "hi");
+    assert!(from_encapsulated_bytes::<&str>(&bytes[..3]).is_err());
+    let mut wrong_endian = *bytes;
+    wrong_endian[1] = 0;
+    assert!(from_encapsulated_bytes::<&str>(&wrong_endian).is_err());
+}
+
 /// Deserializer type for converting CDR data stream to Rust objects.
 ///
 /// This is a serde-based deserializer that uses `CdrReader` internally

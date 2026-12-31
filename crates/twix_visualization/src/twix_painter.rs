@@ -3,10 +3,11 @@ use std::{
     marker::PhantomData,
 };
 
-use eframe::{
-    egui::{Painter, Response, Sense, TextureId, Ui, pos2},
+use egui::{
+    Painter, Response, Sense, TextureId, Ui,
     emath::{Pos2, Rect},
     epaint::{Color32, PathShape, Shape, Stroke},
+    pos2,
 };
 use nalgebra::{SMatrix, Similarity2};
 
@@ -444,9 +445,9 @@ impl<World> TwixPainter<World> {
     pub fn floating_text(
         &self,
         position: Point2<World>,
-        align: eframe::emath::Align2,
+        align: egui::emath::Align2,
         text: String,
-        font_id: eframe::epaint::FontId,
+        font_id: egui::epaint::FontId,
         color: Color32,
     ) {
         let position = self.transform_world_to_pixel(position);

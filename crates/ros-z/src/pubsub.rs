@@ -1,17 +1,46 @@
-use std::time::Duration;
-
 mod metadata;
-mod publisher;
-mod raw;
-mod replay;
-mod subscriber;
-
 pub use metadata::{PublicationId, Received};
-pub use publisher::{PreparedPublication, Publisher, PublisherBuilder};
-pub use raw::{RawPayload, RawPayloadCodec, RawSubscriber, RawSubscriberBuilder};
-pub(crate) use subscriber::SubscriberOptions;
-pub use subscriber::{QueueOverflowReporting, Subscriber, SubscriberBuilder};
 
+/// Controls how local subscriber queue overflow is reported.
+///
+/// This setting only affects reporting. It does not change advertised QoS,
+/// queue capacity, or the queue drop policy. When the local receive queue is
+/// full, the oldest queued sample is still dropped to make room for the newest
+/// sample.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
+pub enum QueueOverflowReporting {
+    /// Do not emit a log message when the local queue overflows.
+    ///
+    /// Dropped samples are still accounted internally.
+    Silent,
+    /// Emit a debug log message for each local queue overflow.
+    Debug,
+    /// Emit a warning log message for each local queue overflow. This is the default reporting mode.
+    #[default]
+    Warn,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+mod publisher;
+#[cfg(not(target_arch = "wasm32"))]
+mod raw;
+#[cfg(not(target_arch = "wasm32"))]
+mod replay;
+#[cfg(not(target_arch = "wasm32"))]
+mod subscriber;
+#[cfg(not(target_arch = "wasm32"))]
+pub use publisher::{PreparedPublication, Publisher, PublisherBuilder};
+#[cfg(not(target_arch = "wasm32"))]
+pub use raw::{RawPayload, RawPayloadCodec, RawSubscriber, RawSubscriberBuilder};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use subscriber::SubscriberOptions;
+#[cfg(not(target_arch = "wasm32"))]
+pub use subscriber::{Subscriber, SubscriberBuilder};
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const DEFAULT_TRANSIENT_LOCAL_REPLAY_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[cfg(test)]

@@ -51,22 +51,30 @@
 
 extern crate self as ros_z;
 
+// Browser clients share the schema and codecs, not the native session runtime.
 /// Attachment helpers for carrying metadata alongside messages.
 pub mod attachment;
 /// Timestamp-indexed, capacity-bounded message cache.
+#[cfg(not(target_arch = "wasm32"))]
 pub mod cache;
 /// Configuration types and builder helpers.
+#[cfg(not(target_arch = "wasm32"))]
 pub mod config;
 /// Zenoh session context and context builder.
+#[cfg(not(target_arch = "wasm32"))]
 pub mod context;
 /// Dynamic (schema-less) message support.
 pub mod dynamic;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod encoding;
+#[cfg(not(target_arch = "wasm32"))]
 mod endpoint_builder;
 /// Entity identity types (`SchemaHash`, `TypeInfo`).
 pub mod entity;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod error;
 /// Native graph introspection (node/topic/service discovery).
+#[cfg(not(target_arch = "wasm32"))]
 pub mod graph;
 /// Typed message wrappers and helpers.
 pub mod message;
@@ -75,20 +83,26 @@ mod nalgebra_field_type_info;
 #[cfg(feature = "ndarray")]
 mod ndarray_field_type_info;
 /// Node creation and management.
+#[cfg(not(target_arch = "wasm32"))]
 pub mod node;
-/// Node-local parameter subsystem.
+/// Parameter wire types and native node-local parameter subsystem.
+#[cfg_attr(target_arch = "wasm32", path = "parameter/web.rs")]
 pub mod parameter;
 /// Convenience re-exports for common ros-z types.
+#[cfg(not(target_arch = "wasm32"))]
 pub mod prelude;
 /// Publishers and subscribers.
 pub mod pubsub;
 /// Quality-of-Service profiles and options.
 pub mod qos;
 /// Internal message queues.
+#[cfg(not(target_arch = "wasm32"))]
 pub mod queue;
 pub mod schema;
 /// Service client and server.
+#[cfg(not(target_arch = "wasm32"))]
 pub mod service;
+#[cfg(not(target_arch = "wasm32"))]
 mod session_config;
 /// Time and clock primitives for runtime and replay integration.
 pub mod time;
@@ -97,13 +111,15 @@ pub mod topic_name;
 /// Runtime type metadata helpers.
 pub mod type_info;
 /// Owned Zenoh buffer type.
+#[cfg(not(target_arch = "wasm32"))]
 pub mod zbuf;
 
+#[cfg(not(target_arch = "wasm32"))]
 #[macro_use]
 pub mod utils;
 
-pub use attachment::{ENDPOINT_GLOBAL_ID_SIZE, EndpointGlobalId};
-pub use entity::{SchemaHash, TypeInfo};
+pub use entity::{ENDPOINT_GLOBAL_ID_SIZE, EndpointGlobalId, SchemaHash, TypeInfo};
+#[cfg(not(target_arch = "wasm32"))]
 pub use error::{Error, Result};
 pub use message::{Message, SerdeCdrCodec, Service};
 pub use ros_z_derive::Message;
@@ -111,6 +127,7 @@ pub use schema::{
     EnumSchemaBuilder, MessageSchema, SchemaBuilder, StructSchemaBuilder, TupleVariantSchemaBuilder,
 };
 pub use type_info::ServiceTypeInfo;
+#[cfg(not(target_arch = "wasm32"))]
 pub use zbuf::ZBuf;
 
 #[doc(hidden)]

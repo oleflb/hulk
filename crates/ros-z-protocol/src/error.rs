@@ -1,4 +1,4 @@
-use crate::entity::EntityConversionError;
+use crate::entity::{EntityConversionError, ProtocolKeyExpr};
 
 pub type Result<T> = std::result::Result<T, ProtocolError>;
 
@@ -11,7 +11,7 @@ pub enum ProtocolError {
     InvalidKeyExpression {
         expression: String,
         #[source]
-        source: zenoh::Error,
+        source: <ProtocolKeyExpr as TryFrom<String>>::Error,
     },
 
     /// Liveliness key expression could not be converted into a ros-z entity.

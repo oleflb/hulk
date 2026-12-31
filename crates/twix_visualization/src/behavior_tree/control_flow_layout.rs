@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use eframe::egui::{Color32, Stroke};
+use egui::{Color32, Stroke};
 use linear_algebra::point;
 use types::behavior_tree::NodeTrace;
 

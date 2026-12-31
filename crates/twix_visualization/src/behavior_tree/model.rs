@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use coordinate_systems::World;
-use eframe::egui::Color32;
+use egui::Color32;
 use linear_algebra::Point2;
 use types::behavior_tree::{NodeTrace, Status};
 

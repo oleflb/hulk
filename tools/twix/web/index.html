@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Twix Web</title>
+    <link data-trunk rel="rust">
+    <style>
+        html, body { margin: 0; height: 100%; background: #1b1b1b; color: white; }
+        canvas { display: block; width: 100%; height: 100%; }
+        #startup { position: absolute; margin: 1rem; }
+    </style>
+</head>
+<body>
+    <div id="startup" role="status">Starting Twix Web…</div>
+    <canvas id="twix" aria-label="Twix Web"></canvas>
+    <script>
+        window.addEventListener("TrunkApplicationStarted", async () => {
+            const startup = document.getElementById("startup");
+            try {
+                const router = new URL(location.href).searchParams.get("router") ?? "ws/127.0.0.1:7446";
+                const twix = new window.wasmBindings.WebTwix();
+                await twix.start(document.getElementById("twix"), router);
+                startup.remove();
+            } catch (error) {
+                startup.textContent = `Could not start Twix Web: ${error}`;
+            }
+        });
+    </script>
+</body>
+</html>

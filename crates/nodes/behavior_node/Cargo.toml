@@ -7,21 +7,23 @@ license.workspace = true
 homepage.workspace = true
 
 [dependencies]
-color-eyre = { workspace = true }
 coordinate_systems = { workspace = true }
-filtering = { workspace = true }
 hsl_network_messages = { workspace = true }
-kinematics = { workspace = true }
 linear_algebra = { workspace = true }
+ros-z = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+types = { workspace = true }
+voronoi = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+color-eyre = { workspace = true }
+filtering = { workspace = true }
+kinematics = { workspace = true }
 nalgebra = { workspace = true }
 path_planner = { workspace = true }
 rand = { workspace = true }
-ros-z = { workspace = true }
-serde = { workspace = true, features = ["derive"] }
 tokio = { workspace = true }
 tracing = { workspace = true }
-types = { workspace = true }
-voronoi = { workspace = true }
 
 [dev-dependencies]
 search_suggestor = { workspace = true }

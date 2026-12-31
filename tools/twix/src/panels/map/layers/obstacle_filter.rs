@@ -19,8 +19,6 @@ impl Layer<Ground> for ObstacleFilter {
     const NAME: &'static str = "Obstacle Filter";
 
     fn new(backend: Arc<RobotBackend>) -> Self {
-        let _runtime_handle = backend.runtime_handle().enter();
-
         let hypotheses = backend
             .observer()
             .observe_typed("obstacle_filter_hypotheses")

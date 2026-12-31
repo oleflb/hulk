@@ -1,57 +1,15 @@
-use std::{env::current_dir, path::PathBuf, str::FromStr, sync::Arc};
+use std::{env::current_dir, path::PathBuf, sync::Arc};
 
 use clap::Parser;
 use color_eyre::{
     Result,
     eyre::{Context as _, ContextCompat as _},
 };
-use configuration::{
-    Configuration,
-    keybind_plugin::{self, KeybindSystem},
-    keys::KeybindAction,
-};
-use eframe::{
-    App, CreationContext, Frame, NativeOptions, Storage,
-    egui::{CentralPanel, Layout, Panel as EguiPanel, Ui},
-    emath::Align,
-    run_native,
-};
-use hulk_widgets::CompletionEdit;
-use layout::{FocusDirection, TwixLayout};
+use eframe::{NativeOptions, run_native};
 use log::{error, warn};
-use panels::{
-    AudioPanel, BehaviorTreePanel, ImagePanel, MapPanel, ParameterPanel, PlotPanel, TextPanel,
-    TimelinePanel,
-};
 use repository::{Repository, inspect_version::check_for_update};
 use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
-use visuals::Visuals;
-
-use crate::{backend::RobotBackend, repaint::ObservationRepaint};
-
-mod backend;
-mod configuration;
-mod graph;
-mod layout;
-mod panel;
-mod panels;
-mod presets;
-mod repaint;
-mod replay;
-mod selectable_panel_macro;
-mod topic_source;
-mod visuals;
-
-impl_selectable_panel!(
-    TextPanel,
-    ImagePanel,
-    MapPanel,
-    ParameterPanel,
-    AudioPanel,
-    BehaviorTreePanel,
-    PlotPanel,
-    TimelinePanel
-);
+use twix::{Configuration, RobotBackend, TwixApp};
 
 #[derive(Debug, Clone, clap::Parser)]
 struct Arguments {
@@ -90,160 +48,6 @@ impl Arguments {
             )?;
         }
         Ok(config)
-    }
-}
-
-struct TwixApp {
-    layout: TwixLayout,
-    namespace_editor: String,
-    _graph_repaint: ObservationRepaint,
-    visual: Visuals,
-    backend: Arc<RobotBackend>,
-    runtime: tokio::runtime::Runtime,
-}
-
-impl TwixApp {
-    fn create(
-        creation_context: &CreationContext,
-        arguments: Arguments,
-        runtime: tokio::runtime::Runtime,
-        backend: Arc<RobotBackend>,
-        configuration: Configuration,
-    ) -> Self {
-        let namespace_editor = backend.namespace();
-        let graph_repaint = ObservationRepaint::graph(&backend, creation_context.egui_ctx.clone());
-
-        let layout = TwixLayout::load(
-            creation_context.storage,
-            &creation_context.egui_ctx,
-            &backend,
-            arguments.clear,
-        );
-
-        keybind_plugin::register(&creation_context.egui_ctx);
-        creation_context
-            .egui_ctx
-            .set_keybinds(Arc::new(configuration.keys));
-
-        let visual = creation_context
-            .storage
-            .and_then(|storage| storage.get_string("style"))
-            .and_then(|theme| Visuals::from_str(&theme).ok())
-            .unwrap_or(Visuals::Dark);
-        visual.set_visual(&creation_context.egui_ctx);
-
-        Self {
-            layout,
-            namespace_editor,
-            _graph_repaint: graph_repaint,
-            visual,
-            backend,
-            runtime,
-        }
-    }
-}
-
-impl App for TwixApp {
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut Frame) {
-        let _runtime_guard = self.runtime.enter();
-        let context = ui.ctx().clone();
-        let shortcuts_enabled = !self.layout.dialog_open();
-
-        EguiPanel::top("top_bar").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.label("Namespace:");
-                    let namespaces = self.backend.namespaces();
-                    let namespace_response = ui
-                        .add(
-                            CompletionEdit::new(
-                                ui.scope_id().with("namespace"),
-                                &namespaces,
-                                &mut self.namespace_editor,
-                            )
-                            .request_focus(
-                                shortcuts_enabled
-                                    && context.keybind_pressed(KeybindAction::FocusNamespace),
-                            ),
-                        )
-                        .on_hover_text(
-                            "Discovered namespaces. You can also enter a namespace manually.",
-                        );
-
-                    if (namespace_response.changed() || namespace_response.lost_focus())
-                        && self.namespace_editor != self.backend.namespace()
-                        && let Err(error) =
-                            self.backend.set_namespace(self.namespace_editor.clone())
-                    {
-                        log::error!("failed to set namespace: {error:#}");
-                        self.namespace_editor = self.backend.namespace();
-                    }
-                });
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.menu_button("Settings", |ui| {
-                        ui.menu_button("Theme", |ui| {
-                            ui.vertical(|ui| {
-                                for visual in Visuals::iter() {
-                                    if ui.button(visual.to_string()).clicked() {
-                                        self.visual = visual;
-                                        self.visual.set_visual(&context);
-                                    }
-                                }
-                            })
-                        });
-                    });
-                });
-            })
-        });
-
-        self.backend.replay().update(&context, &self.backend);
-
-        CentralPanel::default().show(ui, |ui| {
-            let layout = &mut self.layout;
-            if shortcuts_enabled {
-                if context.keybind_pressed(KeybindAction::FocusPanel) {
-                    layout.open_selector(&context);
-                }
-                for (action, direction) in [
-                    (KeybindAction::FocusLeft, FocusDirection::Left),
-                    (KeybindAction::FocusBelow, FocusDirection::Below),
-                    (KeybindAction::FocusAbove, FocusDirection::Above),
-                    (KeybindAction::FocusRight, FocusDirection::Right),
-                ] {
-                    if context.keybind_pressed(action) {
-                        layout.focus(direction, &context);
-                    }
-                }
-                if context.keybind_pressed(KeybindAction::FocusTopic) {
-                    layout.focus_topic(&context);
-                }
-                if context.keybind_pressed(KeybindAction::OpenSplit) {
-                    layout.open_split(&self.backend, &context);
-                }
-                if context.keybind_pressed(KeybindAction::OpenTab) {
-                    layout.open_tab(&self.backend, &context);
-                }
-                if context.keybind_pressed(KeybindAction::DuplicateTab) {
-                    layout.duplicate_focused(&self.backend, &context);
-                }
-                if context.keybind_pressed(KeybindAction::CloseTab) {
-                    layout.close_focused(&self.backend, &context);
-                }
-                if context.keybind_pressed(KeybindAction::CloseAll) {
-                    layout.reset(&self.backend, &context);
-                }
-            }
-            layout.ui(ui, &self.backend);
-        });
-        self.layout.dialogs(&context);
-        self.backend.replay().dispatch(&context, &self.backend);
-    }
-
-    fn save(&mut self, storage: &mut dyn Storage) {
-        self.layout.save(storage);
-        storage.set_string("namespace", self.backend.namespace());
-        storage.set_string("style", self.visual.to_string());
     }
 }
 
@@ -310,8 +114,6 @@ fn main() -> eframe::Result<()> {
         "Twix",
         NativeOptions::default(),
         Box::new(move |creation_context| {
-            egui_extras::install_image_loaders(&creation_context.egui_ctx);
-            egui_material_icons::initialize(&creation_context.egui_ctx);
             let namespace = arguments
                 .namespace
                 .clone()
@@ -324,10 +126,10 @@ fn main() -> eframe::Result<()> {
             ))?;
             Ok(Box::new(TwixApp::create(
                 creation_context,
-                arguments.clone(),
-                runtime,
+                arguments.clear,
                 Arc::new(backend),
                 configuration,
+                runtime,
             )))
         }),
     )

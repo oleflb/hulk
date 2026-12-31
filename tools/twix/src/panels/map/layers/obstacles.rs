@@ -18,8 +18,6 @@ impl Layer<Ground> for Obstacles {
     const NAME: &'static str = "Obstacles";
 
     fn new(backend: Arc<RobotBackend>) -> Self {
-        let _runtime_handle = backend.runtime_handle().enter();
-
         let obstacles = backend
             .observer()
             .observe_typed("obstacles")

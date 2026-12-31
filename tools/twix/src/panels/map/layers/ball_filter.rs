@@ -20,8 +20,6 @@ impl Layer<Ground> for BallFilter {
     const NAME: &'static str = "Ball Filter";
 
     fn new(backend: Arc<RobotBackend>) -> Self {
-        let _runtime_handle = backend.runtime_handle().enter();
-
         let filter = backend
             .observer()
             .observe_typed("ball_filter/ball_filter_state")

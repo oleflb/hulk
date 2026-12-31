@@ -45,27 +45,7 @@ pub fn serialize_cdr_to_zbuf(message: &DynamicStruct) -> Result<ZBuf, DynamicErr
 
 /// Deserialize a dynamic message from CDR bytes.
 pub fn deserialize_cdr(data: &[u8], schema: &Schema) -> Result<DynamicStruct, DynamicError> {
-    schema
-        .validate()
-        .map_err(|error| DynamicError::schema("deserializing dynamic CDR struct", error))?;
-    if data.len() < 4 {
-        return Err(DynamicError::DeserializationError(
-            "CDR data too short for header".into(),
-        ));
-    }
-    let header = &data[0..4];
-    let representation_identifier = &header[0..2];
-    if representation_identifier != [0x00, 0x01] {
-        return Err(DynamicError::DeserializationError(format!(
-            "Expected CDR_LE encapsulation ({:?}), found {:?}",
-            [0x00, 0x01],
-            representation_identifier
-        )));
-    }
-
-    let payload = &data[4..];
-    let mut reader = CdrReader::<LittleEndian>::new(payload);
-    match deserialize_shape_value(&schema.root, schema, &mut reader)? {
+    match deserialize_cdr_value(data, schema)? {
         DynamicValue::Struct(value) => Ok(*value),
         _ => Err(DynamicError::DeserializationError(
             "root schema did not deserialize to a struct".into(),
@@ -75,6 +55,26 @@ pub fn deserialize_cdr(data: &[u8], schema: &Schema) -> Result<DynamicStruct, Dy
 
 /// Deserialize a dynamic root value from CDR bytes.
 pub fn deserialize_cdr_value(data: &[u8], schema: &Schema) -> Result<DynamicValue, DynamicError> {
+    deserialize_cdr_value_impl::<false>(data, schema, 0, 0)
+}
+
+/// Decode CDR while limiting expanded values and recursion depth, even for
+/// shapes that can represent many values with few (or no) bytes.
+pub fn deserialize_cdr_value_with_limits(
+    data: &[u8],
+    schema: &Schema,
+    max_values: usize,
+    max_depth: usize,
+) -> Result<DynamicValue, DynamicError> {
+    deserialize_cdr_value_impl::<true>(data, schema, max_values, max_depth)
+}
+
+fn deserialize_cdr_value_impl<const LIMITED: bool>(
+    data: &[u8],
+    schema: &Schema,
+    max_values: usize,
+    max_depth: usize,
+) -> Result<DynamicValue, DynamicError> {
     schema
         .validate()
         .map_err(|error| DynamicError::schema("deserializing dynamic CDR value", error))?;
@@ -95,7 +95,15 @@ pub fn deserialize_cdr_value(data: &[u8], schema: &Schema) -> Result<DynamicValu
 
     let payload = &data[4..];
     let mut reader = CdrReader::<LittleEndian>::new(payload);
-    deserialize_root_value(schema, &mut reader)
+    deserialize_shape_value::<LIMITED>(
+        &schema.root,
+        schema,
+        &mut reader,
+        &mut DecodeBudget {
+            values: max_values,
+            depth: max_depth,
+        },
+    )
 }
 
 fn serialize_root_value(
@@ -230,11 +238,20 @@ fn serialize_shape_value(
     Ok(())
 }
 
+#[cfg(test)]
 fn deserialize_root_value(
     schema: &Schema,
     reader: &mut CdrReader<LittleEndian>,
 ) -> Result<DynamicValue, DynamicError> {
-    deserialize_shape_value(&schema.root, schema, reader)
+    deserialize_shape_value::<false>(
+        &schema.root,
+        schema,
+        reader,
+        &mut DecodeBudget {
+            values: 0,
+            depth: 0,
+        },
+    )
 }
 
 /// Seek through the containing message, then decode the leaf at the same alignment origin.
@@ -488,10 +505,49 @@ fn skip_payload(
     Ok(())
 }
 
-fn deserialize_shape_value(
+struct DecodeBudget {
+    values: usize,
+    depth: usize,
+}
+
+impl DecodeBudget {
+    fn check_values(&self, count: usize) -> Result<(), DynamicError> {
+        if count > self.values {
+            return Err(DynamicError::DeserializationError(
+                "dynamic CDR value budget exceeded".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn deserialize_shape_value<const LIMITED: bool>(
     shape: &TypeDef,
     schema: &Schema,
     reader: &mut CdrReader<LittleEndian>,
+    budget: &mut DecodeBudget,
+) -> Result<DynamicValue, DynamicError> {
+    if !LIMITED {
+        return deserialize_shape_value_inner::<LIMITED>(shape, schema, reader, budget);
+    }
+    budget.check_values(1)?;
+    if budget.depth == 0 {
+        return Err(DynamicError::DeserializationError(
+            "dynamic CDR depth budget exceeded".into(),
+        ));
+    }
+    budget.values -= 1;
+    budget.depth -= 1;
+    let value = deserialize_shape_value_inner::<LIMITED>(shape, schema, reader, budget);
+    budget.depth += 1;
+    value
+}
+
+fn deserialize_shape_value_inner<const LIMITED: bool>(
+    shape: &TypeDef,
+    schema: &Schema,
+    reader: &mut CdrReader<LittleEndian>,
+    budget: &mut DecodeBudget,
 ) -> Result<DynamicValue, DynamicError> {
     match shape {
         TypeDef::Primitive(PrimitiveTypeDef::Unit) => Ok(DynamicValue::Unit),
@@ -537,7 +593,7 @@ fn deserialize_shape_value(
             match reader.read_u32().map_err(DynamicError::deserialization)? {
                 0 => Ok(DynamicValue::Optional(None)),
                 1 => Ok(DynamicValue::Optional(Some(Box::new(
-                    deserialize_shape_value(element, schema, reader)?,
+                    deserialize_shape_value::<LIMITED>(element, schema, reader, budget)?,
                 )))),
                 other => Err(DynamicError::deserialization(CdrError::InvalidOptionTag(
                     other,
@@ -548,36 +604,56 @@ fn deserialize_shape_value(
             SequenceLengthDef::Dynamic
                 if matches!(element.as_ref(), TypeDef::Primitive(PrimitiveTypeDef::U8)) =>
             {
-                Ok(DynamicValue::Bytes(
-                    reader
-                        .read_byte_sequence()
-                        .map_err(DynamicError::deserialization)?
-                        .to_vec(),
-                ))
+                let bytes = reader
+                    .read_byte_sequence()
+                    .map_err(DynamicError::deserialization)?;
+                if LIMITED {
+                    budget.check_values(bytes.len())?;
+                    budget.values -= bytes.len();
+                }
+                Ok(DynamicValue::Bytes(bytes.to_vec()))
             }
             SequenceLengthDef::Dynamic => {
                 let len = reader
                     .read_sequence_length()
                     .map_err(DynamicError::deserialization)?;
+                if LIMITED {
+                    budget.check_values(len)?;
+                }
                 let mut values = Vec::with_capacity(len);
                 for _ in 0..len {
-                    values.push(deserialize_shape_value(element, schema, reader)?);
+                    values.push(deserialize_shape_value::<LIMITED>(
+                        element, schema, reader, budget,
+                    )?);
                 }
                 Ok(DynamicValue::Sequence(values))
             }
             SequenceLengthDef::Fixed(len) => {
+                if LIMITED {
+                    budget.check_values(*len)?;
+                }
                 let mut values = Vec::with_capacity(*len);
                 for _ in 0..*len {
-                    values.push(deserialize_shape_value(element, schema, reader)?);
+                    values.push(deserialize_shape_value::<LIMITED>(
+                        element, schema, reader, budget,
+                    )?);
                 }
                 Ok(DynamicValue::Sequence(values))
             }
         },
         TypeDef::Named(name) => match schema.definitions.get(name) {
             Some(TypeDefinition::Struct(definition)) => {
+                if LIMITED {
+                    budget.check_values(definition.fields.len())?;
+                }
                 let mut values = Vec::with_capacity(definition.fields.len());
                 for field in &definition.fields {
-                    values.push(deserialize_shape_value(&field.shape, schema, reader)?);
+                    values.push(deserialize_shape_value::<LIMITED>(
+                        &field.shape,
+                        schema,
+                        reader,
+                        budget,
+                    )?);
                 }
                 Ok(DynamicValue::Struct(Box::new(
                     DynamicStruct::from_values_unchecked(
@@ -601,7 +677,12 @@ fn deserialize_shape_value(
                 Ok(DynamicValue::Enum(EnumValue {
                     variant_index,
                     variant_name: variant.name.clone(),
-                    payload: deserialize_runtime_enum_payload(&variant.payload, schema, reader)?,
+                    payload: deserialize_runtime_enum_payload::<LIMITED>(
+                        &variant.payload,
+                        schema,
+                        reader,
+                        budget,
+                    )?,
                 }))
             }
             None => Err(DynamicError::DeserializationError(format!(
@@ -612,11 +693,14 @@ fn deserialize_shape_value(
             let len = reader
                 .read_sequence_length()
                 .map_err(DynamicError::deserialization)?;
+            if LIMITED {
+                budget.check_values(len.saturating_mul(2))?;
+            }
             let mut entries = Vec::with_capacity(len);
             for _ in 0..len {
                 entries.push((
-                    deserialize_shape_value(key, schema, reader)?,
-                    deserialize_shape_value(value, schema, reader)?,
+                    deserialize_shape_value::<LIMITED>(key, schema, reader, budget)?,
+                    deserialize_shape_value::<LIMITED>(value, schema, reader, budget)?,
                 ));
             }
             Ok(DynamicValue::Map(entries))
@@ -653,19 +737,20 @@ fn serialize_runtime_enum_payload(
     }
 }
 
-fn deserialize_runtime_enum_payload(
+fn deserialize_runtime_enum_payload<const LIMITED: bool>(
     schema: &EnumPayloadDef,
     bundle: &Schema,
     reader: &mut CdrReader<LittleEndian>,
+    budget: &mut DecodeBudget,
 ) -> Result<EnumPayloadValue, DynamicError> {
     match schema {
         EnumPayloadDef::Unit => Ok(EnumPayloadValue::Unit),
         EnumPayloadDef::Newtype(schema) => Ok(EnumPayloadValue::Newtype(Box::new(
-            deserialize_shape_value(schema, bundle, reader)?,
+            deserialize_shape_value::<LIMITED>(schema, bundle, reader, budget)?,
         ))),
         EnumPayloadDef::Tuple(schemas) => schemas
             .iter()
-            .map(|schema| deserialize_shape_value(schema, bundle, reader))
+            .map(|schema| deserialize_shape_value::<LIMITED>(schema, bundle, reader, budget))
             .collect::<Result<Vec<_>, _>>()
             .map(EnumPayloadValue::Tuple),
         EnumPayloadDef::Struct(fields) => fields
@@ -673,7 +758,12 @@ fn deserialize_runtime_enum_payload(
             .map(|field| {
                 Ok(DynamicNamedValue {
                     name: field.name.clone(),
-                    value: deserialize_shape_value(&field.shape, bundle, reader)?,
+                    value: deserialize_shape_value::<LIMITED>(
+                        &field.shape,
+                        bundle,
+                        reader,
+                        budget,
+                    )?,
                 })
             })
             .collect::<Result<Vec<_>, DynamicError>>()
@@ -704,6 +794,20 @@ mod tests {
         assert_eq!(value, DynamicValue::Unit);
         assert_eq!(serialize_cdr_value(&schema, &value).unwrap(), bytes);
         assert!(value.validate_against(&Arc::new(bool::schema())).is_err());
+    }
+
+    #[test]
+    fn limited_cdr_decode_rejects_value_and_depth_overruns() {
+        let schema = Arc::new(Vec::<()>::schema());
+        let bytes = b"\x00\x01\x00\x00\x0b\x00\x00\x00";
+        let error = deserialize_cdr_value_with_limits(bytes, &schema, 10, 10).unwrap_err();
+        assert!(error.to_string().contains("value budget exceeded"));
+
+        let schema = Arc::new(Option::<()>::schema());
+        let bytes = b"\x00\x01\x00\x00\x01\x00\x00\x00";
+        let error = deserialize_cdr_value_with_limits(bytes, &schema, 10, 1).unwrap_err();
+        assert!(error.to_string().contains("depth budget exceeded"));
+        assert!(deserialize_cdr_value_with_limits(bytes, &schema, 10, 2).is_ok());
     }
 
     #[test]

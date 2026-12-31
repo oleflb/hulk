@@ -755,14 +755,10 @@ fn create_observation(
     context: &impl ObservationContext,
     topic: &str,
 ) -> Result<(DynamicTopicObservation, ObservationRepaint), Report> {
-    let runtime_handle = context.backend().runtime_handle().clone();
-    let _runtime_context = runtime_handle.enter();
     let observation = context
         .backend()
-        .observer()
         .observe_dynamic(topic)
-        .wrap_err("failed to create audio topic observation")?
-        .spawn();
+        .wrap_err("failed to create audio topic observation")?;
     let repaint = observation.repaint_on_updates(context);
     Ok((observation, repaint))
 }

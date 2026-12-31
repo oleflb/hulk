@@ -1,8 +1,13 @@
+#[cfg(not(target_arch = "wasm32"))]
 use zenoh::{bytes::ZBytes, sample::Sample};
+#[cfg(not(target_arch = "wasm32"))]
 use zenoh_ext::{z_deserialize, z_serialize};
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::error::{Error, WireError};
-use crate::time::{Clock, Time};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::time::Clock;
+use crate::time::Time;
 
 pub use ros_z_protocol::entity::{ENDPOINT_GLOBAL_ID_SIZE, EndpointGlobalId};
 
@@ -14,6 +19,24 @@ pub struct Attachment {
 }
 
 impl Attachment {
+    /// Zenoh serialization of `(i64, i64, [u8; 16])`: little-endian integers
+    /// followed by the single-byte VarInt array length and the publisher ID.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let (sequence, rest) = bytes.split_first_chunk::<8>()?;
+        let (timestamp, rest) = rest.split_first_chunk::<8>()?;
+        let (&len, id) = rest.split_first()?;
+        if usize::from(len) != ENDPOINT_GLOBAL_ID_SIZE {
+            return None;
+        }
+        let id: [u8; ENDPOINT_GLOBAL_ID_SIZE] = id.try_into().ok()?;
+        Some(Self {
+            sequence_number: i64::from_le_bytes(*sequence),
+            source_timestamp: i64::from_le_bytes(*timestamp),
+            source_global_id: id.into(),
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new(sequence_number: i64, source_global_id: EndpointGlobalId) -> Self {
         Self::with_source_time(
             sequence_number,
@@ -22,6 +45,7 @@ impl Attachment {
         )
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn with_clock(
         sequence_number: i64,
         source_global_id: EndpointGlobalId,
@@ -47,6 +71,7 @@ impl Attachment {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl TryFrom<&ZBytes> for Attachment {
     type Error = zenoh::Error;
     fn try_from(value: &ZBytes) -> Result<Self, Self::Error> {
@@ -61,6 +86,7 @@ impl TryFrom<&ZBytes> for Attachment {
 }
 
 /// Decode required publication metadata without decoding the sample payload.
+#[cfg(not(target_arch = "wasm32"))]
 impl TryFrom<&Sample> for Attachment {
     type Error = Error;
 
@@ -74,6 +100,7 @@ impl TryFrom<&Sample> for Attachment {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl From<Attachment> for ZBytes {
     fn from(value: Attachment) -> Self {
         z_serialize(&(
@@ -96,6 +123,12 @@ mod tests {
             Attachment::with_source_time(42, endpoint_global_id, Time::from_nanos(123_456));
 
         let encoded = ZBytes::from(attachment);
+        let wire = encoded.to_bytes().into_owned();
+        let portable = Attachment::from_bytes(&wire).unwrap();
+        assert_eq!(portable.source_timestamp, 123_456);
+        assert_eq!(portable.sequence_number, 42);
+        assert_eq!(portable.source_global_id, endpoint_global_id);
+        assert!(Attachment::from_bytes(&wire[..wire.len() - 1]).is_none());
         let key_expr = "test/key".parse::<zenoh::key_expr::KeyExpr>().unwrap();
         let sample: Sample = zenoh::sample::SampleBuilder::put(key_expr, "payload")
             .attachment(encoded)

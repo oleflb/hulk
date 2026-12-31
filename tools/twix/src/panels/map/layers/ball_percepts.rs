@@ -19,8 +19,6 @@ impl Layer<Ground> for BallPercepts {
     const NAME: &'static str = "Ball Percepts";
 
     fn new(backend: Arc<RobotBackend>) -> Self {
-        let _runtime_handle = backend.runtime_handle().enter();
-
         let ball_percepts = backend
             .observer()
             .observe_typed("ball_filter/ball_percepts")

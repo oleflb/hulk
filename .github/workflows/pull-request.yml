@@ -29,6 +29,8 @@ jobs:
           lfs: true
       - name: Check
         run: ./pepsi clippy --locked . -- --deny warnings
+      - name: Check Twix and ROS-Z browser libraries
+        run: cargo check --locked --lib -p ros-z-debug -p twix --target wasm32-unknown-unknown
 
   check-cargo-lock:
     name: Check Cargo.lock

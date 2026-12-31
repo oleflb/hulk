@@ -1,0 +1,30 @@
+[package]
+name = "ros-z-web"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Until the patched browser transport has a published revision, keep it out of
+# the native workspace and lockfile.
+[workspace]
+
+[features]
+# Feed futures use their own wakers, not Embassy executor task wakers.
+debug = ["dep:ros-z-debug", "dep:tokio", "dep:futures-util", "dep:web-time", "embassy-time/generic-queue-64"]
+
+[dependencies]
+embassy-futures = "0.1.2"
+embassy-sync = "0.7.2"
+embassy-time = { version = "0.5.0", features = ["wasm"] }
+event-listener = "5"
+futures-util = { version = "0.3", optional = true }
+ros-z-debug = { path = "../ros-z-debug", optional = true }
+tokio = { version = "1", features = ["sync", "macros"], optional = true }
+web-time = { version = "1", optional = true }
+ros-z = { path = "../ros-z" }
+ros-z-cdr = { path = "../ros-z-cdr" }
+ros-z-protocol = { path = "../ros-z-protocol" }
+serde = "1"
+serde_json = "1"
+zenoh-nostd = { path = "../../../zenoh-nostd/crates/zenoh-nostd", features = ["alloc", "web_console"] }
+zenoh-wasm = { path = "../../../zenoh-nostd/platforms/zenoh-wasm" }

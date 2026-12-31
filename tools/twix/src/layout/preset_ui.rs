@@ -1,4 +1,4 @@
-use std::{fs, path::PathBuf};
+use std::path::PathBuf;
 
 use eframe::egui::{
     self, Align, Button, Context, Id, Key, Modal, Rect, RichText, TextEdit, Ui, Window, vec2,
@@ -102,7 +102,7 @@ impl PresetUi {
                 title,
                 saved: saved.into(),
             }),
-            Source::User(path) => match fs::read_to_string(&path) {
+            Source::User(path) => match presets::load(&path) {
                 Ok(saved) => Some(LayoutRequest::Import { tabs, title, saved }),
                 Err(error) => {
                     self.error = Some(format!("{}: {error}", path.display()));
@@ -136,7 +136,7 @@ impl PresetUi {
                 let path = presets::directory()
                     .and_then(|directory| presets::path(&directory, &dialog.name));
                 if refresh_overwrite {
-                    dialog.overwrite = path.as_ref().is_ok_and(|path| path.exists());
+                    dialog.overwrite = path.as_ref().is_ok_and(|path| presets::exists(path));
                 }
                 let label = if dialog.overwrite {
                     "Overwrite"
@@ -211,7 +211,7 @@ impl PresetUi {
                 .inner
             });
             if response.inner {
-                match fs::remove_file(&path) {
+                match presets::remove(&path) {
                     Ok(()) => self.delete_error = None,
                     Err(error) => {
                         self.delete_error = Some(format!("Could not delete preset: {error}"));
@@ -300,6 +300,7 @@ fn show_choices(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn context() -> Context {
         let context = Context::default();

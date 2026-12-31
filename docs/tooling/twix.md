@@ -2,6 +2,8 @@
 
 Twix is the ROS-Z debugging UI.
 
+The [Twix Web preview](../../tools/twix/web/README.md) runs the same application, docking layout and panels in a browser using a Zenoh WebSocket endpoint.
+
 Run it from the repository with:
 
 ```bash

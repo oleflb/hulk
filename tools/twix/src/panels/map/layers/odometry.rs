@@ -23,8 +23,6 @@ impl Layer<Field> for Odometry {
     const NAME: &'static str = "Odometry";
 
     fn new(backend: Arc<RobotBackend>) -> Self {
-        let _runtime_handle = backend.runtime_handle().enter();
-
         let retention = RetentionPolicy::time_window_with_max_samples(
             TRAIL_DURATION,
             NonZeroUsize::new(TRAIL_MAX_SAMPLES).expect("trail sample cap must be non-zero"),

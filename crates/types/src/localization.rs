@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use nalgebra::{SMatrix, vector};
 use ros_z::Message;
+#[cfg(not(target_arch = "wasm32"))]
 use ros_z::cache::Cache;
 use ros_z::time::Time;
 use serde::{Deserialize, Serialize};
@@ -114,6 +115,7 @@ pub fn project_ground_to_field(
 pub const MAX_GROUND_POSE_TIME_DISTANCE: Duration = Duration::from_millis(100);
 
 /// Find the ground transform nearest the pose timestamp, within the allowed time difference.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn robot_to_ground_at(
     cache: &Cache<Option<Isometry3<Robot, Ground>>>,
     time: Time,

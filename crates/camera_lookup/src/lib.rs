@@ -1,13 +1,19 @@
 //! Compose camera projections from timestamped ROS-Z samples.
 use std::time::Duration;
 
-use coordinate_systems::{Ground, Head, LeftCameraPixel, Robot};
+#[cfg(not(target_arch = "wasm32"))]
+use coordinate_systems::Ground;
+use coordinate_systems::{Head, LeftCameraPixel, Robot};
 use kinematics::robot_kinematics::RobotKinematics;
+#[cfg(not(target_arch = "wasm32"))]
 use linear_algebra::Isometry3;
 use projection::CameraMatrix;
-use ros_z::{cache::Cache, time::Time};
+#[cfg(not(target_arch = "wasm32"))]
+use ros_z::cache::Cache;
+use ros_z::time::Time;
 
 /// Return the kinematics timestamp so each filter can enforce its own age limit.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn ground_camera_at(
     head: &Cache<CameraMatrix<Head, LeftCameraPixel>>,
     kinematics: &Cache<RobotKinematics>,

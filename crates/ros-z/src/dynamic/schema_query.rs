@@ -1,11 +1,19 @@
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
+#[cfg(not(target_arch = "wasm32"))]
 use tracing::{debug, warn};
 
-use super::schema_service::{GetSchema, GetSchemaRequest, GetSchemaResponse};
-use super::{discovery::TopicSchemaCandidate, error::DynamicError, schema::Schema};
+#[cfg(not(target_arch = "wasm32"))]
+use super::{
+    discovery::TopicSchemaCandidate,
+    schema_wire::{GetSchema, GetSchemaRequest},
+};
+use super::{error::DynamicError, schema::Schema, schema_wire::GetSchemaResponse};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::endpoint_builder::{EndpointBuilderContext, service_endpoint_type};
 use crate::entity::SchemaHash;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::{service::ServiceClientBuilder, topic_name::qualify_remote_private_service_name};
 use std::sync::Arc;
 
@@ -26,29 +34,12 @@ fn bundle_root_name(bundle: &ros_z_schema::SchemaBundle) -> Result<&str, Dynamic
     Ok(name.as_str())
 }
 
-fn response_root_name_or_expected<'a>(
-    response: &'a GetSchemaResponse,
-    expected_type_name: &'a str,
-) -> Result<&'a str, DynamicError> {
-    match &response.schema.root {
-        ros_z_schema::TypeDef::Named(name) => {
-            let name = name.as_str();
-            if name != expected_type_name {
-                return Err(DynamicError::SerializationError(format!(
-                    "schema response root '{}' does not match requested type name '{}'",
-                    name, expected_type_name
-                )));
-            }
-            Ok(name)
-        }
-        _ => Ok(expected_type_name),
-    }
-}
-
+#[cfg(not(target_arch = "wasm32"))]
 fn request_schema_hash(discovered_hash: &SchemaHash) -> String {
     discovered_hash.to_hash_string()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn build_schema_request(candidate: &TopicSchemaCandidate) -> GetSchemaRequest {
     GetSchemaRequest {
         root_type_name: candidate.type_name.clone(),
@@ -95,6 +86,7 @@ fn validate_response_hash(
     Ok(declared_hash)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn query_schema(
     context: &EndpointBuilderContext,
     candidate: &TopicSchemaCandidate,
@@ -184,10 +176,13 @@ pub fn schema_from_response_with_hash(
     response_schema(response)
 }
 
-pub(crate) fn schema_from_response_for_candidate(
+/// Validate a schema response against the type name and hash advertised by a publisher.
+/// Primitive and collection roots have no embedded name, so only the hash can be checked.
+pub fn schema_from_response_for_type(
     response: &GetSchemaResponse,
-    candidate: &TopicSchemaCandidate,
-) -> Result<(String, Schema, SchemaHash), DynamicError> {
+    expected_type_name: &str,
+    expected_hash: SchemaHash,
+) -> Result<Schema, DynamicError> {
     if !response.successful {
         return Err(DynamicError::SerializationError(format!(
             "Response indicates failure: {}",
@@ -195,10 +190,25 @@ pub(crate) fn schema_from_response_for_candidate(
         )));
     }
 
-    let schema_hash = validate_response_hash(response, Some(candidate.schema_hash))?;
-    let root_name = response_root_name_or_expected(response, &candidate.type_name)?;
-    let schema = response_schema(response)?;
-    Ok((root_name.to_string(), schema, schema_hash))
+    validate_response_hash(response, Some(expected_hash))?;
+    if let ros_z_schema::TypeDef::Named(name) = &response.schema.root
+        && name.as_str() != expected_type_name
+    {
+        return Err(DynamicError::SerializationError(format!(
+            "schema response root '{name}' does not match requested type name '{expected_type_name}'"
+        )));
+    }
+    response_schema(response)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn schema_from_response_for_candidate(
+    response: &GetSchemaResponse,
+    candidate: &TopicSchemaCandidate,
+) -> Result<(String, Schema, SchemaHash), DynamicError> {
+    let schema =
+        schema_from_response_for_type(response, &candidate.type_name, candidate.schema_hash)?;
+    Ok((candidate.type_name.clone(), schema, candidate.schema_hash))
 }
 
 #[cfg(test)]
@@ -219,7 +229,7 @@ mod tests {
     }
 
     #[test]
-    fn candidate_schema_response_rejects_mismatched_root_even_when_hash_matches() {
+    fn schema_response_rejects_mismatched_root_even_when_hash_matches() {
         let schema = empty_struct_bundle("test_msgs::Wrong");
         let schema_hash = ros_z_schema::compute_hash(&schema).unwrap();
         let response = GetSchemaResponse {
@@ -228,17 +238,33 @@ mod tests {
             schema,
             failure_reason: String::new(),
         };
-        let candidate = TopicSchemaCandidate {
-            namespace: "/robot".to_string(),
-            node_name: "talker".to_string(),
-            type_name: "test_msgs::Expected".to_string(),
-            schema_hash,
-        };
-
-        let error = schema_from_response_for_candidate(&response, &candidate).unwrap_err();
+        let error = schema_from_response_for_type(&response, "test_msgs::Expected", schema_hash)
+            .unwrap_err();
 
         assert!(error.to_string().contains("root"));
         assert!(error.to_string().contains("test_msgs::Expected"));
         assert!(error.to_string().contains("test_msgs::Wrong"));
+    }
+
+    #[test]
+    fn schema_response_checks_both_bundle_and_publisher_hash() {
+        let schema = empty_struct_bundle("test_msgs::Expected");
+        let hash = ros_z_schema::compute_hash(&schema).unwrap();
+        let mut response = GetSchemaResponse {
+            successful: true,
+            schema_hash: hash.to_hash_string(),
+            schema,
+            failure_reason: String::new(),
+        };
+        assert!(schema_from_response_for_type(&response, "test_msgs::Expected", hash).is_ok());
+        assert!(
+            schema_from_response_for_type(&response, "test_msgs::Expected", SchemaHash::zero())
+                .is_err()
+        );
+        response.schema_hash = SchemaHash::zero().to_hash_string();
+        assert!(
+            schema_from_response_for_type(&response, "test_msgs::Expected", SchemaHash::zero())
+                .is_err()
+        );
     }
 }

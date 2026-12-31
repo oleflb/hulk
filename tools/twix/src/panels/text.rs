@@ -1,14 +1,15 @@
 use std::sync::Arc;
 
 use color_eyre::{Report, eyre::Context as _};
-use eframe::egui::{ScrollArea, TextEdit, Ui};
-use ros_z::dynamic::{DynamicPayload, SelectionError, ValuePath};
+use eframe::egui::Ui;
+use ros_z::dynamic::DynamicPayload;
 use ros_z_debug::{DynamicTopicObservation, SampleRecord};
 use serde_json::{Value, json};
 
 use crate::{
     panel::{Panel, PanelCreationContext, PanelUiContext},
     repaint::{ObservationContext, ObservationRepaint, RepaintOnUpdates},
+    text_view::TextView,
     topic_source::TopicSourceEditor,
 };
 
@@ -34,10 +35,7 @@ struct ObservedTopic {
 struct RenderedRecordCache {
     sample: Option<Arc<SampleRecord<DynamicPayload>>>,
     field_path: String,
-    selection_error: Option<SelectionError>,
-    value: Option<Value>,
-    pretty: Option<String>,
-    compact: Option<String>,
+    view: TextView,
 }
 
 impl Panel for TextPanel {
@@ -106,44 +104,26 @@ impl Panel for TextPanel {
             return;
         }
 
-        ScrollArea::both()
-            .id_salt("text-panel-content")
-            .auto_shrink([false; 2])
-            .show(ui, |ui| match &mut self.observation {
-                ObservationState::Idle => {
-                    ui.label("No observation.");
+        match &mut self.observation {
+            ObservationState::Idle => {
+                ui.label("No observation.");
+            }
+            ObservationState::Error(error) => {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            ObservationState::Observing(observed) => {
+                if let ros_z_debug::TopicObservationStatus::Observing { cache } =
+                    observed.observation.status()
+                    && let Some(message) = cache.message()
+                {
+                    ui.colored_label(ui.visuals().error_fg_color, message);
+                    return;
                 }
-                ObservationState::Error(error) => {
-                    ui.colored_label(ui.visuals().error_fg_color, error);
-                }
-                ObservationState::Observing(observed) => {
-                    observed
-                        .render_cache
-                        .refresh(observed.observation.latest(), self.source.field_path());
-
-                    if let Some(error) = &observed.render_cache.selection_error {
-                        let color = if error.is_unavailable() {
-                            ui.visuals().warn_fg_color
-                        } else {
-                            ui.visuals().error_fg_color
-                        };
-                        ui.colored_label(color, error.to_string());
-                    }
-
-                    if observed.render_cache.sample.is_none() {
-                        ui.label("no data yet");
-                    }
-                    if let Some(rendered) = observed.render_cache.rendered_json_buffer(self.pretty)
-                    {
-                        ui.add(
-                            TextEdit::multiline(rendered)
-                                .font(eframe::egui::TextStyle::Monospace)
-                                .desired_width(f32::INFINITY)
-                                .interactive(false),
-                        );
-                    }
-                }
-            });
+                let cache = &mut observed.render_cache;
+                cache.refresh(observed.observation.latest(), self.source.field_path());
+                cache.view.ui(ui, cache.sample.is_some(), self.pretty);
+            }
+        }
     }
 
     fn save(&self) -> Value {
@@ -189,43 +169,8 @@ impl RenderedRecordCache {
 
         self.sample = sample;
         self.field_path = field_path.to_owned();
-        self.selection_error = None;
-        self.value = None;
-        self.pretty = None;
-        self.compact = None;
-
-        let Some(record) = &self.sample else {
-            return;
-        };
-        match field_path
-            .parse::<ValuePath>()
-            .and_then(|path| path.select(&record.value))
-        {
-            Ok(value) => self.value = Some(value.to_json(Default::default())),
-            Err(error) => self.selection_error = Some(error),
-        }
-    }
-
-    fn rendered_json_buffer(&mut self, pretty: bool) -> Option<&mut String> {
-        let value = self.value.as_ref()?;
-        let rendered = if pretty {
-            &mut self.pretty
-        } else {
-            &mut self.compact
-        };
-
-        if rendered.is_none() {
-            *rendered = Some(render_json(value, pretty));
-        }
-
-        rendered.as_mut()
-    }
-
-    #[cfg(test)]
-    fn replace_json_for_test(&mut self, value: Value) {
-        self.value = Some(value);
-        self.pretty = None;
-        self.compact = None;
+        self.view
+            .refresh(self.sample.as_ref().map(|record| &record.value), field_path);
     }
 }
 
@@ -240,29 +185,14 @@ fn same_sample(
     }
 }
 
-fn render_json(value: &Value, pretty: bool) -> String {
-    let rendered = if pretty {
-        serde_json::to_string_pretty(value)
-    } else {
-        serde_json::to_string(value)
-    };
-
-    rendered.unwrap_or_else(|error| format!("failed to render JSON: {error}"))
-}
-
 fn create_observation(
     context: &impl ObservationContext,
     topic: &str,
 ) -> Result<(DynamicTopicObservation, ObservationRepaint), Report> {
-    let runtime_handle = context.backend().runtime_handle().clone();
-    // ros_z_debug spawns observation tasks internally and needs a current runtime.
-    let _runtime_context = runtime_handle.enter();
     let observation = context
         .backend()
-        .observer()
         .observe_dynamic(topic)
-        .wrap_err("failed to create dynamic topic observation")?
-        .spawn();
+        .wrap_err("failed to create dynamic topic observation")?;
     let repaint = observation.repaint_on_updates(context);
     Ok((observation, repaint))
 }
@@ -276,34 +206,7 @@ mod tests {
 
     use crate::{backend::RobotBackend, panel::PanelCreationContext};
 
-    use super::{ObservationState, Panel, RenderedRecordCache, TextPanel};
-
-    #[test]
-    fn render_cache_reuses_serialized_json_for_unchanged_sample_and_format() {
-        let mut cache = RenderedRecordCache::default();
-        cache.replace_json_for_test(json!({ "answer": 42 }));
-
-        let first = cache.rendered_json_buffer(true).unwrap().as_ptr();
-        let second = cache.rendered_json_buffer(true).unwrap().as_ptr();
-
-        assert_eq!(first, second);
-    }
-
-    #[test]
-    fn render_cache_exposes_mutable_display_buffer_for_unchanged_sample_and_format() {
-        let mut cache = RenderedRecordCache::default();
-        cache.replace_json_for_test(json!({ "answer": 42 }));
-
-        let rendered = cache.rendered_json_buffer(true).unwrap();
-        rendered.push_str("\nlocal display state");
-
-        assert!(
-            cache
-                .rendered_json_buffer(true)
-                .unwrap()
-                .ends_with("local display state")
-        );
-    }
+    use super::{ObservationState, Panel, TextPanel};
 
     #[test]
     fn save_preserves_topic_field_and_pretty_flag() {

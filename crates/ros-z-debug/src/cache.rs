@@ -107,6 +107,7 @@ pub struct CachedJsonSubscription {
 }
 
 impl CachedJsonSubscription {
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn new(
         dynamic: CachedSubscription<DynamicPayload>,
         policy: JsonRenderPolicy,
@@ -253,6 +254,7 @@ impl<V> CachedSubscriptionState<V> {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn spawn<F, Fut>(
         status: CachedSubscriptionStatusSnapshot,
         retention: RetentionPolicy,
@@ -271,11 +273,11 @@ impl<V> CachedSubscriptionState<V> {
 
     pub(crate) fn spawn_receive<F, Fut>(self: &Arc<Self>, receive_loop: F)
     where
-        F: FnOnce(std::sync::Weak<Self>, CancellationToken) -> Fut,
-        Fut: std::future::Future<Output = ()> + Send + 'static,
+        F: FnOnce(Weak<Self>, CancellationToken) -> Fut,
+        Fut: Future<Output = ()> + Send + 'static,
         V: Send + Sync + 'static,
     {
-        tokio::spawn(receive_loop(
+        crate::runtime::spawn(receive_loop(
             Arc::downgrade(self),
             self.cancellation_token(),
         ));
@@ -317,6 +319,7 @@ impl<V> CachedSubscriptionState<V> {
         self.query.lock().take();
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn store_latest(&self, record: Arc<SampleRecord<V>>) {
         let mut meta = self.meta.lock();
         let CachedSubscriptionMeta::Open { status, updates } = &mut *meta else {
@@ -338,6 +341,7 @@ impl<V> CachedSubscriptionState<V> {
         let _ = updates.send(CachedSubscriptionUpdate::DataChanged);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_receive_error(&self, status: CachedSubscriptionStatus) {
         let mut meta = self.meta.lock();
         let CachedSubscriptionMeta::Open {

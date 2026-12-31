@@ -1,5 +1,5 @@
 use coordinate_systems::World;
-use eframe::egui::{Align2, Color32, FontId, Response, Stroke};
+use egui::{Align2, Color32, FontId, Response, Stroke};
 use linear_algebra::{Point2, distance_squared};
 
 use crate::twix_painter::TwixPainter;
